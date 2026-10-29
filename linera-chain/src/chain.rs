@@ -640,6 +640,17 @@ where
         &mut self,
         new_trackers: BTreeMap<ValidatorPublicKey, u64>,
     ) {
+        // Several synchronizations can race on the same trackers, so a batch of "new" trackers
+        // is often stale or a no-op by the time it gets here. `get_mut()` on a `RegisterView`
+        // dirties it unconditionally (see 56fab73a6d), so only take it if this batch actually
+        // advances at least one entry -- otherwise we'd write a byte-identical map to storage.
+        let current = self.received_certificate_trackers.get();
+        let advances = new_trackers.iter().any(|(name, tracker)| {
+            current.get(name).is_none_or(|t| tracker > t)
+        });
+        if !advances {
+            return;
+        }
         for (name, tracker) in new_trackers {
             self.received_certificate_trackers
                 .get_mut()

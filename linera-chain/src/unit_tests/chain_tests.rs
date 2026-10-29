@@ -1222,3 +1222,57 @@ async fn test_insert_block_hash_leaves_unchanged_preprocess_height_clean() -> an
     assert_eq!(*chain.next_height_to_preprocess.get(), BlockHeight(2));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_update_received_certificate_trackers_skips_stale_writes() -> anyhow::Result<()> {
+    let chain_id = ChainId(CryptoHash::test_hash("chain"));
+    let mut chain = ChainStateView::new(chain_id).await;
+    let validator = ValidatorPublicKey::test_key(0);
+
+    chain.update_received_certificate_trackers(BTreeMap::from([(validator, 5)]));
+    chain.save().await?;
+    assert_eq!(
+        *chain
+            .received_certificate_trackers
+            .get()
+            .get(&validator)
+            .unwrap(),
+        5
+    );
+
+    // A stale (lower) report must not write the register.
+    chain.update_received_certificate_trackers(BTreeMap::from([(validator, 3)]));
+    let mut batch = Batch::new();
+    chain.received_certificate_trackers.pre_save(&mut batch)?;
+    assert!(
+        batch.is_empty(),
+        "a tracker report that doesn't advance the map must not write the register"
+    );
+
+    // An equal report must not write the register either.
+    chain.update_received_certificate_trackers(BTreeMap::from([(validator, 5)]));
+    let mut batch = Batch::new();
+    chain.received_certificate_trackers.pre_save(&mut batch)?;
+    assert!(
+        batch.is_empty(),
+        "a tracker report equal to the stored value must not write the register"
+    );
+
+    // A genuinely advancing report must still write the register.
+    chain.update_received_certificate_trackers(BTreeMap::from([(validator, 7)]));
+    let mut batch = Batch::new();
+    chain.received_certificate_trackers.pre_save(&mut batch)?;
+    assert!(
+        !batch.is_empty(),
+        "an advancing tracker report must still write the register"
+    );
+    assert_eq!(
+        *chain
+            .received_certificate_trackers
+            .get()
+            .get(&validator)
+            .unwrap(),
+        7
+    );
+    Ok(())
+}
