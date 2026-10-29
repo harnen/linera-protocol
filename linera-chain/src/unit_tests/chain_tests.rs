@@ -1222,3 +1222,53 @@ async fn test_insert_block_hash_leaves_unchanged_preprocess_height_clean() -> an
     assert_eq!(*chain.next_height_to_preprocess.get(), BlockHeight(2));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_chain_manager_reset_leaves_unchanged_fields_clean() -> anyhow::Result<()> {
+    let chain_id = ChainId(CryptoHash::test_hash("chain"));
+    let mut chain = ChainStateView::new(chain_id).await;
+    let owner: AccountOwner = AccountPublicKey::test_key(0).into();
+    let ownership = ChainOwnership::single(owner);
+    let height = BlockHeight(1);
+    let local_time = Timestamp::from(0u64);
+
+    chain
+        .manager
+        .reset(ownership.clone(), height, local_time, std::iter::empty())?;
+    chain.save().await?;
+    assert_eq!(*chain.manager.ownership.get(), ownership);
+
+    // Resetting again with the exact same ownership/height/time must not write the
+    // fields that didn't actually change.
+    chain
+        .manager
+        .reset(ownership.clone(), height, local_time, std::iter::empty())?;
+    let mut batch = Batch::new();
+    chain.manager.ownership.pre_save(&mut batch)?;
+    chain.manager.fallback_owners.pre_save(&mut batch)?;
+    chain.manager.current_round.pre_save(&mut batch)?;
+    chain.manager.signed_proposal.pre_save(&mut batch)?;
+    chain.manager.confirmed_vote.pre_save(&mut batch)?;
+    assert!(
+        batch.is_empty(),
+        "resetting the chain manager with unchanged ownership must not rewrite unchanged fields"
+    );
+
+    // A genuinely different ownership must still be written.
+    let other_owner: AccountOwner = AccountPublicKey::test_key(1).into();
+    let other_ownership = ChainOwnership::single(other_owner);
+    chain.manager.reset(
+        other_ownership.clone(),
+        height,
+        local_time,
+        std::iter::empty(),
+    )?;
+    let mut batch = Batch::new();
+    chain.manager.ownership.pre_save(&mut batch)?;
+    assert!(
+        !batch.is_empty(),
+        "resetting the chain manager with different ownership must still write it"
+    );
+    assert_eq!(*chain.manager.ownership.get(), other_ownership);
+    Ok(())
+}
