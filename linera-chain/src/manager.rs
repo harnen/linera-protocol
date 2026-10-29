@@ -250,14 +250,67 @@ where
         let round_duration = ownership.round_timeout(current_round);
         let round_timeout = round_duration.map(|rd| local_time.saturating_add(rd));
 
-        self.clear();
-        self.seed.set(height.0);
-        self.ownership.set(ownership);
-        self.distribution.set(distribution);
-        self.fallback_distribution.set(fallback_distribution);
-        self.fallback_owners.set(fallback_owners);
-        self.current_round.set(current_round);
-        self.round_timeout.set(round_timeout);
+        // `RegisterView::{clear,set,get_mut}` all dirty the register unconditionally, even when
+        // the value doesn't actually change (see 56fab73a6d). `self.clear()` touched all ~14
+        // fields below on every confirmed block; in a steady-state chain (no reconfiguration)
+        // most of them are byte-identical to what's already stored. Only touch a field when its
+        // value is actually transitioning.
+        //
+        // The per-round proposal/vote state always *should* become empty again here; only the
+        // `Option`s that aren't already `None` need clearing.
+        if self.signed_proposal.get().is_some() {
+            self.signed_proposal.clear();
+        }
+        if self.proposed.get().is_some() {
+            self.proposed.clear();
+        }
+        if self.locking_block.get().is_some() {
+            self.locking_block.clear();
+        }
+        if self.timeout.get().is_some() {
+            self.timeout.clear();
+        }
+        if self.confirmed_vote.get().is_some() {
+            self.confirmed_vote.clear();
+        }
+        if self.validated_vote.get().is_some() {
+            self.validated_vote.clear();
+        }
+        if self.timeout_vote.get().is_some() {
+            self.timeout_vote.clear();
+        }
+        if self.fallback_vote.get().is_some() {
+            self.fallback_vote.clear();
+        }
+        // These two aren't `RegisterView`s and aren't covered by the per-field clears above;
+        // `self.clear()` used to reset them unconditionally too, so keep doing that -- they're
+        // out of scope for this optimization.
+        self.proposed_blobs.clear();
+        self.locking_blobs.clear();
+
+        if *self.seed.get() != height.0 {
+            self.seed.set(height.0);
+        }
+        // `distribution`/`fallback_distribution` (`Option<WeightedAliasIndex<u64>>`) have no
+        // `PartialEq` impl to compare directly, but each is a pure function of `ownership`/
+        // `fallback_owners` respectively, so gate the (re)write on the comparison of the input
+        // that determines it instead of the derived value itself.
+        let ownership_changed = *self.ownership.get() != ownership;
+        if ownership_changed {
+            self.ownership.set(ownership);
+            self.distribution.set(distribution);
+        }
+        let fallback_owners_changed = *self.fallback_owners.get() != fallback_owners;
+        if fallback_owners_changed {
+            self.fallback_owners.set(fallback_owners);
+            self.fallback_distribution.set(fallback_distribution);
+        }
+        if *self.current_round.get() != current_round {
+            self.current_round.set(current_round);
+        }
+        if *self.round_timeout.get() != round_timeout {
+            self.round_timeout.set(round_timeout);
+        }
         Ok(())
     }
 
