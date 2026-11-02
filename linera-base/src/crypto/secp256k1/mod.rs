@@ -433,15 +433,36 @@ impl Secp256k1Signature {
     where
         T: BcsSignable<'de> + fmt::Debug,
     {
-        use k256::ecdsa::signature::hazmat::PrehashVerifier;
-
-        author
-            .0
-            .verify_prehash(&prehash, &self.0)
-            .map_err(|error| CryptoError::InvalidSignature {
-                error: error.to_string(),
+        // libsecp256k1 verifies ~2.5x faster than k256. Both reject high-S signatures, so
+        // they accept exactly the same signatures.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let invalid = |error: String| CryptoError::InvalidSignature {
+                error,
                 type_name: T::type_name().to_string(),
-            })
+            };
+            let point = author.0.to_encoded_point(false);
+            let public_key = libsecp256k1::PublicKey::from_slice(point.as_bytes())
+                .map_err(|error| invalid(error.to_string()))?;
+            let signature = libsecp256k1::ecdsa::Signature::from_compact(&self.0.to_bytes())
+                .map_err(|error| invalid(error.to_string()))?;
+            let message = libsecp256k1::Message::from_digest(prehash);
+            libsecp256k1::SECP256K1
+                .verify_ecdsa(&message, &signature, &public_key)
+                .map_err(|error| invalid(error.to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use k256::ecdsa::signature::hazmat::PrehashVerifier;
+
+            author
+                .0
+                .verify_prehash(&prehash, &self.0)
+                .map_err(|error| CryptoError::InvalidSignature {
+                    error: error.to_string(),
+                    type_name: T::type_name().to_string(),
+                })
+        }
     }
 
     /// Creates a signature from the bytes.

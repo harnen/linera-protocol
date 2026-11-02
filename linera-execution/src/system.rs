@@ -703,7 +703,7 @@ where
         recipient: Account,
         amount: Amount,
     ) -> Result<Option<OutgoingMessage>, ExecutionError> {
-        let source_chain_id = self.context().extra().chain_id();
+        let source_chain_id = self.balance.context().extra().chain_id();
         if recipient.chain_id == source_chain_id {
             // Handle same-chain transfer locally.
             let target = recipient.owner;
@@ -770,7 +770,7 @@ where
         );
         ensure!(amount > Amount::ZERO, ExecutionError::IncorrectClaimAmount);
 
-        let current_chain_id = self.context().extra().chain_id();
+        let current_chain_id = self.balance.context().extra().chain_id();
         if target_id == current_chain_id {
             // Handle same-chain claim locally by processing the withdraw operation directly
             self.debit(&source, amount).await?;

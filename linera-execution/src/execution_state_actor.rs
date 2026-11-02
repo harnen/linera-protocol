@@ -1128,7 +1128,9 @@ where
         context: OperationContext,
         operation: Operation,
     ) -> Result<(), ExecutionError> {
-        assert_eq!(context.chain_id, self.state.context().extra().chain_id());
+        // `View::context()` clones the whole view hierarchy's context, which is costly to do
+        // once per operation just for this invariant check.
+        debug_assert_eq!(context.chain_id, self.state.context().extra().chain_id());
         match operation {
             Operation::System(op) => match *op {
                 SystemOperation::Checkpoint => {

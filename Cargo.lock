@@ -5061,6 +5061,7 @@ dependencies = [
  "rand 0.8.5",
  "reqwest 0.11.27",
  "ruzstd",
+ "secp256k1",
  "serde",
  "serde-name",
  "serde_bytes",
