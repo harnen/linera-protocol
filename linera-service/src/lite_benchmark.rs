@@ -26,7 +26,7 @@
 //! exchange that other rounds require.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File},
     future::Future,
     io::Write as _,
@@ -46,7 +46,7 @@ use linera_base::{
     data_types::{Epoch, Round, Timestamp},
     identifiers::{AccountOwner, ChainId},
 };
-use linera_cache::ValueCache;
+use linera_cache::{Arc as CacheArc, ValueCache};
 use linera_chain::{
     data_types::{BlockProposal, IncomingBundle, ProposedBlock, Transaction},
     justification::JustificationChain,
@@ -60,7 +60,7 @@ use linera_core::{
     client::chain_client,
     data_types::{ChainInfoQuery, ClientOutcome},
     environment,
-    node::{CrossChainMessageDelivery, ValidatorNode, ValidatorNodeProvider as _},
+    node::{CrossChainMessageDelivery, NodeError, ValidatorNode, ValidatorNodeProvider as _},
     remote_node::RemoteNode,
 };
 use linera_execution::{committee::Committee, Operation};
@@ -747,13 +747,14 @@ impl AnyChainClient {
     /// Proposes and commits one block. `process_messages`/`bundle_cap` only apply to the lite
     /// client; the full client relies on `ChainClient`'s own inbox handling, and is currently
     /// only used with `--traffic-mode independent`, which never has bundles to drain (see
-    /// `ClientMode::Full`'s doc comment).
+    /// `ClientMode::Full`'s doc comment). Returns the committed block's transaction and bundle
+    /// counts (the lite client may have re-proposed an earlier block instead of `operations`).
     async fn propose_and_commit(
         &mut self,
         operations: Vec<Operation>,
         process_messages: bool,
         bundle_cap: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         match self {
             AnyChainClient::Lite(client) => {
                 client
@@ -761,8 +762,9 @@ impl AnyChainClient {
                     .await
             }
             AnyChainClient::Full(client) => {
+                let num_tx = operations.len();
                 match client.execute_operations(operations, vec![]).await {
-                    Ok(ClientOutcome::Committed(_)) => Ok(0),
+                    Ok(ClientOutcome::Committed(_)) => Ok((num_tx, 0)),
                     Ok(ClientOutcome::WaitForTimeout(_)) => {
                         Err(anyhow!("block did not commit: waiting for a round timeout"))
                     }
@@ -862,7 +864,7 @@ async fn run_chain(
             }
         };
         let operations = generator.generate_operations(owner, block_sizer.next_size());
-        let num_tx = operations.len();
+        let mut num_tx = operations.len();
         // Cap the incoming bundles this block will drain: an explicit limit, or twice the
         // block's own operation count, so a backlog is spread over several blocks instead of
         // one huge one, and the cap tracks the (possibly variable) block size. Unused when
@@ -874,7 +876,8 @@ async fn run_chain(
             .await;
         let duration = before.elapsed();
         let (result, num_bundles) = match outcome {
-            Ok(num_bundles) => {
+            Ok((committed_tx, num_bundles)) => {
+                num_tx = committed_tx;
                 success_count.fetch_add(1, Ordering::Relaxed);
                 ("committed", num_bundles)
             }
@@ -931,6 +934,24 @@ struct LiteChainClient {
     /// Whether every round trip races all validators and stops at a quorum instead of waiting
     /// for literally everyone (see `--quorum-only`).
     quorum_only: bool,
+    /// With `quorum_only`, this chain's most recent certificates, oldest first, to bring a
+    /// validator that missed some of them up to date (see `propose_and_commit`).
+    recent_certificates: VecDeque<CacheArc<ConfirmedBlockCertificate>>,
+    /// With `quorum_only`, the proposal that failed to get certified and must be proposed again
+    /// unchanged: validators that voted for it are locked on it in `Round::Fast`.
+    retry: Option<PendingBlock>,
+}
+
+/// How many recent certificates `LiteChainClient` keeps for catching validators up.
+const RECENT_CERTIFICATES: usize = 32;
+
+/// A signed proposal waiting to be certified, plus what `propose_and_commit` needs to finish it.
+#[derive(Clone)]
+struct PendingBlock {
+    proposal: BlockProposal,
+    consumed: HashSet<(ChainId, linera_base::data_types::Cursor)>,
+    num_tx: usize,
+    num_bundles: usize,
 }
 
 impl LiteChainClient {
@@ -980,6 +1001,8 @@ impl LiteChainClient {
                             pending_bundles: Vec::new(),
                             light_certificates,
                             quorum_only,
+                            recent_certificates: VecDeque::new(),
+                            retry: None,
                         });
                     }
                     Err(error) => {
@@ -1007,6 +1030,8 @@ impl LiteChainClient {
                         pending_bundles: Vec::new(),
                         light_certificates,
                         quorum_only,
+                        recent_certificates: VecDeque::new(),
+                        retry: None,
                     });
                 }
                 Err(error) => {
@@ -1037,53 +1062,60 @@ impl LiteChainClient {
         operations: Vec<linera_execution::Operation>,
         process_messages: bool,
         bundle_cap: usize,
-    ) -> Result<usize> {
-        let bundles: Vec<IncomingBundle> = if process_messages {
-            self.pending_bundles
-                .iter()
-                .take(bundle_cap)
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
+    ) -> Result<(usize, usize)> {
+        let pending = match self.retry.take() {
+            Some(pending) => pending,
+            None => {
+                self.new_proposal(operations, process_messages, bundle_cap)
+                    .await?
+            }
         };
-        let num_bundles = bundles.len();
-        // The bundles this block consumes, so the next block's pending set can exclude them (the
-        // confirmed-value fetch below sees them still in the inboxes, since our certificate has
-        // not been broadcast yet).
-        let consumed: HashSet<_> = bundles
-            .iter()
-            .map(|bundle| (bundle.origin, bundle.bundle.cursor()))
-            .collect();
-        let transactions = bundles
-            .into_iter()
-            .map(Transaction::ReceiveMessages)
-            .chain(operations.into_iter().map(Transaction::ExecuteOperation))
-            .collect();
-        let block = ProposedBlock {
-            chain_id: self.chain_id,
-            epoch: self.epoch,
-            transactions,
-            height: self.height,
-            timestamp: Timestamp::now(),
-            authenticated_owner: Some(self.owner),
-            previous_block_hash: self.previous_block_hash,
-        };
-        let proposal = BlockProposal::new_initial(self.owner, Round::Fast, block, &self.signer)
-            .await
-            .map_err(|error| anyhow!("failed to sign the block proposal: {error}"))?;
+        if self.quorum_only {
+            self.retry = Some(pending.clone());
+        }
+        let PendingBlock {
+            proposal,
+            consumed,
+            num_tx,
+            num_bundles,
+        } = pending;
 
         // Broadcast the proposal to every validator and collect their `ConfirmedBlock` votes.
         // With --quorum-only, race all validators and stop once a quorum's worth of weight has
         // responded (plus a short grace period for stragglers), instead of waiting for
         // literally everyone -- see `race_to_quorum`.
         let responses = if self.quorum_only {
+            let recent_certificates = &self.recent_certificates;
             race_to_quorum(
                 self.nodes.iter().map(|(public_key, node)| {
                     let proposal = proposal.clone();
                     let public_key = *public_key;
                     let node = node.clone();
-                    (public_key, async move { node.handle_block_proposal(proposal).await })
+                    (public_key, async move {
+                        match node.handle_block_proposal(proposal.clone()).await {
+                            // The validator missed some of our earlier certificates (e.g. it was
+                            // not among the quorum that the certificate round waited for): send
+                            // it the missing ones and ask again, like the production client's
+                            // `ValidatorUpdater` does.
+                            Err(NodeError::UnexpectedBlockHeight {
+                                expected_block_height,
+                                found_block_height,
+                            }) if expected_block_height < found_block_height => {
+                                for certificate in recent_certificates.iter().filter(|certificate| {
+                                    let height = certificate.block().header.height;
+                                    height >= expected_block_height && height < found_block_height
+                                }) {
+                                    node.handle_confirmed_certificate(
+                                        certificate.clone(),
+                                        CrossChainMessageDelivery::NonBlocking,
+                                    )
+                                    .await?;
+                                }
+                                node.handle_block_proposal(proposal).await
+                            }
+                            result => result,
+                        }
+                    })
                 }),
                 &self.committee,
             )
@@ -1191,12 +1223,9 @@ impl LiteChainClient {
                 &self.committee,
             )
             .await;
-            let accepted_weight: u64 = responses
-                .iter()
-                .filter(|(_, result)| result.is_ok())
-                .map(|(public_key, _)| self.committee.weight(public_key))
-                .sum();
-            accepted_weight >= self.committee.quorum_threshold()
+            // The certificate is final, so any acceptance commits the block (as in the default
+            // path); a validator that missed it is caught up in the next vote round.
+            responses.iter().any(|(_, result)| result.is_ok())
         } else {
             let results = join_all(self.nodes.iter().map(|(public_key, node)| {
                 let node = node.clone();
@@ -1239,11 +1268,69 @@ impl LiteChainClient {
 
         self.previous_block_hash = Some(certificate.hash());
         self.height = self.height.try_add_one()?;
+        if self.quorum_only {
+            self.retry = None;
+            if self.recent_certificates.len() == RECENT_CERTIFICATES {
+                self.recent_certificates.pop_front();
+            }
+            self.recent_certificates.push_back(cached_certificate);
+        }
         // Only now that the block committed (so its bundles are being removed from the inboxes)
         // do we adopt the next pending set. On a failed block we keep `self.pending_bundles` as
         // it was, so the next attempt retries the same, still-pending bundles.
         self.pending_bundles = next_pending;
-        Ok(num_bundles)
+        Ok((num_tx, num_bundles))
+    }
+
+    /// Builds and signs the next block proposal, draining up to `bundle_cap` of the pending
+    /// bundles if `process_messages` is set.
+    async fn new_proposal(
+        &self,
+        operations: Vec<linera_execution::Operation>,
+        process_messages: bool,
+        bundle_cap: usize,
+    ) -> Result<PendingBlock> {
+        let bundles: Vec<IncomingBundle> = if process_messages {
+            self.pending_bundles
+                .iter()
+                .take(bundle_cap)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let num_bundles = bundles.len();
+        let num_tx = operations.len();
+        // The bundles this block consumes, so the next block's pending set can exclude them (the
+        // confirmed-value fetch below sees them still in the inboxes, since our certificate has
+        // not been broadcast yet).
+        let consumed: HashSet<_> = bundles
+            .iter()
+            .map(|bundle| (bundle.origin, bundle.bundle.cursor()))
+            .collect();
+        let transactions = bundles
+            .into_iter()
+            .map(Transaction::ReceiveMessages)
+            .chain(operations.into_iter().map(Transaction::ExecuteOperation))
+            .collect();
+        let block = ProposedBlock {
+            chain_id: self.chain_id,
+            epoch: self.epoch,
+            transactions,
+            height: self.height,
+            timestamp: Timestamp::now(),
+            authenticated_owner: Some(self.owner),
+            previous_block_hash: self.previous_block_hash,
+        };
+        let proposal = BlockProposal::new_initial(self.owner, Round::Fast, block, &self.signer)
+            .await
+            .map_err(|error| anyhow!("failed to sign the block proposal: {error}"))?;
+        Ok(PendingBlock {
+            proposal,
+            consumed,
+            num_tx,
+            num_bundles,
+        })
     }
 
     /// In one parallel round trip to every validator, fetches the confirmed block value for
