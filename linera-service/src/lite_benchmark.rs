@@ -840,7 +840,8 @@ async fn run_chain(
                 let period_secs = period.as_secs_f64();
                 let elapsed = time::Instant::now().saturating_duration_since(phase_anchor);
                 let periods_elapsed = (elapsed.as_secs_f64() / period_secs).ceil();
-                let next_tick = phase_anchor + Duration::from_secs_f64(periods_elapsed * period_secs);
+                let next_tick =
+                    phase_anchor + Duration::from_secs_f64(periods_elapsed * period_secs);
                 let mut new_interval = time::interval_at(next_tick, period);
                 // The default (`Burst`) fires every missed tick back-to-back with no pacing
                 // gap once behind schedule, trying to catch up to the *original* schedule --
@@ -944,6 +945,9 @@ struct LiteChainClient {
 
 /// How many recent certificates `LiteChainClient` keeps for catching validators up.
 const RECENT_CERTIFICATES: usize = 32;
+
+/// How long to wait for one validator to say which certificate published a blob.
+const BLOB_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A signed proposal waiting to be certified, plus what `propose_and_commit` needs to finish it.
 #[derive(Clone)]
@@ -1121,14 +1125,23 @@ impl LiteChainClient {
                             // it the certificate that published each blob, here fetched from any
                             // validator that has it, and ask again.
                             Err(NodeError::BlobsNotFound(blob_ids)) => {
+                                warn!(%public_key, ?blob_ids, "validator is missing blobs, sending it the certificates that published them");
                                 for blob_id in blob_ids {
-                                    for (other_key, other) in nodes.iter() {
-                                        if *other_key == public_key {
-                                            continue;
-                                        }
-                                        if let Ok(certificate) =
-                                            other.blob_last_used_by_certificate(blob_id).await
-                                        {
+                                    // Ask every other validator at once, each with a timeout: a
+                                    // crashed one does not answer, and asking one at a time
+                                    // would stall the whole vote behind its retries.
+                                    let mut lookups: FuturesUnordered<_> = nodes
+                                        .iter()
+                                        .filter(|(other_key, _)| *other_key != public_key)
+                                        .map(|(_, other)| {
+                                            time::timeout(
+                                                BLOB_LOOKUP_TIMEOUT,
+                                                other.blob_last_used_by_certificate(blob_id),
+                                            )
+                                        })
+                                        .collect();
+                                    while let Some(lookup) = lookups.next().await {
+                                        if let Ok(Ok(certificate)) = lookup {
                                             node.handle_confirmed_certificate(
                                                 value_cache
                                                     .insert(&certificate.hash(), certificate),
