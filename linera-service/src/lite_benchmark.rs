@@ -1086,6 +1086,8 @@ impl LiteChainClient {
         // literally everyone -- see `race_to_quorum`.
         let responses = if self.quorum_only {
             let recent_certificates = &self.recent_certificates;
+            let nodes = &self.nodes;
+            let value_cache = &self.value_cache;
             race_to_quorum(
                 self.nodes.iter().map(|(public_key, node)| {
                     let proposal = proposal.clone();
@@ -1110,6 +1112,32 @@ impl LiteChainClient {
                                         CrossChainMessageDelivery::NonBlocking,
                                     )
                                     .await?;
+                                }
+                                node.handle_block_proposal(proposal).await
+                            }
+                            // The validator lacks blobs the proposal needs, typically our chain's
+                            // `ChainDescription` because it missed the parent block that created
+                            // the chain. Like `ValidatorUpdater::send_chain_info_for_blobs`, send
+                            // it the certificate that published each blob, here fetched from any
+                            // validator that has it, and ask again.
+                            Err(NodeError::BlobsNotFound(blob_ids)) => {
+                                for blob_id in blob_ids {
+                                    for (other_key, other) in nodes.iter() {
+                                        if *other_key == public_key {
+                                            continue;
+                                        }
+                                        if let Ok(certificate) =
+                                            other.blob_last_used_by_certificate(blob_id).await
+                                        {
+                                            node.handle_confirmed_certificate(
+                                                value_cache
+                                                    .insert(&certificate.hash(), certificate),
+                                                CrossChainMessageDelivery::NonBlocking,
+                                            )
+                                            .await?;
+                                            break;
+                                        }
+                                    }
                                 }
                                 node.handle_block_proposal(proposal).await
                             }
