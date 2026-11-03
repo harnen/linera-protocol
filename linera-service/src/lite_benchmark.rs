@@ -43,8 +43,8 @@ use clap::Parser;
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt as _};
 use linera_base::{
     crypto::{CryptoHash, InMemorySigner, Signer as _, ValidatorPublicKey, ValidatorSignature},
-    data_types::{Epoch, Round, Timestamp},
-    identifiers::{AccountOwner, ChainId},
+    data_types::{ChainDescription, ChainOrigin, Epoch, Round, Timestamp},
+    identifiers::{AccountOwner, BlobId, BlobType, ChainId},
 };
 use linera_cache::{Arc as CacheArc, ValueCache};
 use linera_chain::{
@@ -949,6 +949,9 @@ const RECENT_CERTIFICATES: usize = 32;
 /// How long to wait for one validator to say which certificate published a blob.
 const BLOB_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many levels of missing parent-chain blocks to fill in before giving up.
+const MAX_BLOB_DEPTH: usize = 4;
+
 /// A signed proposal waiting to be certified, plus what `propose_and_commit` needs to finish it.
 #[derive(Clone)]
 struct PendingBlock {
@@ -1126,32 +1129,15 @@ impl LiteChainClient {
                             // validator that has it, and ask again.
                             Err(NodeError::BlobsNotFound(blob_ids)) => {
                                 warn!(%public_key, ?blob_ids, "validator is missing blobs, sending it the certificates that published them");
-                                for blob_id in blob_ids {
-                                    // Ask every other validator at once, each with a timeout: a
-                                    // crashed one does not answer, and asking one at a time
-                                    // would stall the whole vote behind its retries.
-                                    let mut lookups: FuturesUnordered<_> = nodes
-                                        .iter()
-                                        .filter(|(other_key, _)| *other_key != public_key)
-                                        .map(|(_, other)| {
-                                            time::timeout(
-                                                BLOB_LOOKUP_TIMEOUT,
-                                                other.blob_last_used_by_certificate(blob_id),
-                                            )
-                                        })
-                                        .collect();
-                                    while let Some(lookup) = lookups.next().await {
-                                        if let Ok(Ok(certificate)) = lookup {
-                                            node.handle_confirmed_certificate(
-                                                value_cache
-                                                    .insert(&certificate.hash(), certificate),
-                                                CrossChainMessageDelivery::NonBlocking,
-                                            )
-                                            .await?;
-                                            break;
-                                        }
-                                    }
-                                }
+                                send_missing_blobs(
+                                    &node,
+                                    public_key,
+                                    nodes,
+                                    value_cache,
+                                    blob_ids,
+                                    MAX_BLOB_DEPTH,
+                                )
+                                .await?;
                                 node.handle_block_proposal(proposal).await
                             }
                             result => result,
@@ -1533,6 +1519,106 @@ fn common_prefix_bundles(per_node: Vec<Vec<IncomingBundle>>) -> Vec<IncomingBund
 /// retries the TCP connection forever and so never resolves `Ok` or `Err`) cannot hang this
 /// forever even if quorum is never reached. Only used in `--quorum-only` mode; the
 /// non-quorum-only path still uses `join_all`, so its behavior is unaffected.
+/// Sends a validator the certificates that published the blobs it is missing, like
+/// `ValidatorUpdater::send_chain_info_for_blobs`, but looked up on the other validators since the
+/// lite client keeps no history. A certificate that itself needs blobs the validator lacks (e.g. a
+/// parent chain that the validator also missed) gets those first, up to `depth` levels.
+fn send_missing_blobs<'a>(
+    node: &'a Client,
+    public_key: ValidatorPublicKey,
+    nodes: &'a [(ValidatorPublicKey, Client)],
+    value_cache: &'a ValueCache<CryptoHash, ConfirmedBlockCertificate>,
+    blob_ids: Vec<BlobId>,
+    depth: usize,
+) -> futures::future::BoxFuture<'a, Result<(), NodeError>> {
+    Box::pin(async move {
+        for blob_id in blob_ids {
+            let Some(certificate) = publishing_certificate(public_key, nodes, blob_id).await else {
+                continue;
+            };
+            let certificate = value_cache.insert(&certificate.hash(), certificate);
+            match node
+                .handle_confirmed_certificate(
+                    certificate.clone(),
+                    CrossChainMessageDelivery::NonBlocking,
+                )
+                .await
+            {
+                Err(NodeError::BlobsNotFound(missing)) if depth > 0 => {
+                    send_missing_blobs(node, public_key, nodes, value_cache, missing, depth - 1)
+                        .await?;
+                    node.handle_confirmed_certificate(
+                        certificate,
+                        CrossChainMessageDelivery::NonBlocking,
+                    )
+                    .await?;
+                }
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Finds the certificate that published `blob_id`. A `ChainDescription` was published by the
+/// parent block recorded in its own origin; the last block that *used* it is usually one of the
+/// chain's own blocks, which a validator missing the description can't process either.
+async fn publishing_certificate(
+    public_key: ValidatorPublicKey,
+    nodes: &[(ValidatorPublicKey, Client)],
+    blob_id: BlobId,
+) -> Option<ConfirmedBlockCertificate> {
+    if blob_id.blob_type != BlobType::ChainDescription {
+        return first_answer(public_key, nodes, |node| {
+            node.blob_last_used_by_certificate(blob_id)
+        })
+        .await;
+    }
+    let content = first_answer(public_key, nodes, |node| node.download_blob(blob_id)).await?;
+    let description: ChainDescription = bcs::from_bytes(content.bytes()).ok()?;
+    let ChainOrigin::Child {
+        parent,
+        block_height,
+        ..
+    } = description.origin()
+    else {
+        return None;
+    };
+    first_answer(public_key, nodes, |node| {
+        node.download_certificates_by_heights(parent, vec![block_height])
+    })
+    .await?
+    .into_iter()
+    .next()
+}
+
+/// Asks every validator except `public_key` at once, each with a timeout (a crashed validator
+/// never answers, and its client retries for longer than a benchmark runs), and returns the
+/// first successful answer.
+async fn first_answer<'a, T, F, Fut>(
+    public_key: ValidatorPublicKey,
+    nodes: &'a [(ValidatorPublicKey, Client)],
+    request: F,
+) -> Option<T>
+where
+    F: Fn(&'a Client) -> Fut,
+    Fut: Future<Output = Result<T, NodeError>>,
+{
+    let mut answers: FuturesUnordered<_> = nodes
+        .iter()
+        .filter(|(other_key, _)| *other_key != public_key)
+        .map(|(_, node)| time::timeout(BLOB_LOOKUP_TIMEOUT, request(node)))
+        .collect();
+    while let Some(answer) = answers.next().await {
+        if let Ok(Ok(value)) = answer {
+            return Some(value);
+        }
+    }
+    None
+}
+
 async fn race_to_quorum<F, T, E>(
     requests: impl IntoIterator<Item = (ValidatorPublicKey, F)>,
     committee: &Committee,
