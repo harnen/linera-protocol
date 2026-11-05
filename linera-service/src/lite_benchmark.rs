@@ -32,7 +32,7 @@ use std::{
     io::Write as _,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -132,9 +132,10 @@ struct Args {
     chains: Vec<ChainId>,
 
     /// Target number of blocks per second, summed across all benchmarked chains. Ignored if
-    /// --bps-schedule is given.
+    /// --bps-schedule is given. Fractional, so that a large chain pool can still be given a
+    /// low total rate (e.g. 0.2 bps over 5 chains: one block per chain every 25s).
     #[arg(long, default_value = "1")]
-    bps: usize,
+    bps: f64,
 
     /// A time-varying target rate instead of a fixed --bps: comma-separated
     /// `offset_seconds:bps` pairs (e.g. "0:50,30:50,30:800,120:800,150:50"), each giving the
@@ -274,6 +275,19 @@ struct Args {
     /// --light-certificates) matters more once each round trip is expensive.
     #[arg(long, default_value_t = 0)]
     simulated_latency_ms: u64,
+
+    /// Open-loop load: each chain keeps to its target schedule no matter how slowly its blocks
+    /// commit. A chain still has at most one block in flight, so a tick that comes due while
+    /// the previous block is pending waits for it and is then proposed immediately (missed
+    /// ticks are queued, not dropped), and its latency is measured from the tick's *scheduled*
+    /// time rather than from the moment it was proposed. Under overload the queueing shows up
+    /// as growing latency, like any open-loop benchmark, instead of the chain silently
+    /// proposing less often. In the per-block CSV, `ts_within_experiment` is then the
+    /// scheduled time and `duration_micros` runs from it to the commit, so ts + duration is
+    /// still the commit time. Without it (the default), missed ticks are dropped and latency
+    /// runs from the proposal.
+    #[arg(long)]
+    open_loop: bool,
 }
 
 fn main() -> Result<()> {
@@ -493,7 +507,7 @@ async fn run(args: Args) -> Result<()> {
     // The current total bps (summed across all chains), read by every run_chain task each
     // tick and divided evenly by num_chains. Fixed for the whole run unless --bps-schedule is
     // given, in which case a background task updates it as the schedule progresses.
-    let current_bps = Arc::new(AtomicUsize::new(args.bps));
+    let current_bps = Arc::new(AtomicU64::new(args.bps.to_bits()));
     if let Some(spec) = &args.bps_schedule {
         let schedule = parse_bps_schedule(spec)?;
         info!(?schedule, "using a time-varying bps schedule");
@@ -511,7 +525,7 @@ async fn run(args: Args) -> Result<()> {
                             .rev()
                             .find(|(offset, _)| (*offset as f64) <= elapsed)
                             .map_or(0, |(_, bps)| *bps);
-                        current_bps.store(bps, Ordering::Relaxed);
+                        current_bps.store((bps as f64).to_bits(), Ordering::Relaxed);
                     }
                 }
             }
@@ -570,7 +584,8 @@ async fn run(args: Args) -> Result<()> {
         // only: it's just meant to break up the initial thundering herd, not to track
         // --bps-schedule changes, and it disappears into the ordinary jitter of consensus
         // round-trips within the first few ticks anyway.
-        let per_chain_bps = current_bps.load(Ordering::Relaxed) as f64 / num_chains.max(1) as f64;
+        let per_chain_bps =
+            f64::from_bits(current_bps.load(Ordering::Relaxed)) / num_chains.max(1) as f64;
         let de_sync_sleep = (per_chain_bps > 0.0)
             .then(|| Duration::from_secs_f64(rand::random::<f64>() / per_chain_bps));
         // Only `independent` mode never produces cross-chain messages; in every other mode each
@@ -594,6 +609,7 @@ async fn run(args: Args) -> Result<()> {
             failure_count,
             start,
             de_sync_sleep,
+            args.open_loop,
         ));
     }
 
@@ -784,7 +800,7 @@ async fn run_chain(
     chain_id: ChainId,
     mut generator: NativeFungibleTransferGenerator,
     owner: AccountOwner,
-    current_bps: Arc<AtomicUsize>,
+    current_bps: Arc<AtomicU64>,
     num_chains: usize,
     mut block_sizer: BlockSizer,
     process_messages: bool,
@@ -794,6 +810,7 @@ async fn run_chain(
     failure_count: Arc<AtomicUsize>,
     start: Instant,
     de_sync_sleep: Option<Duration>,
+    open_loop: bool,
 ) -> Result<Vec<BlockRecord>> {
     // De-sync from every other chain's task before the first tick, so they don't all propose
     // a block in lockstep (see the comment where this is computed, in `main`). This delays
@@ -832,7 +849,7 @@ async fn run_chain(
         if shutdown.is_cancelled() {
             break;
         }
-        let bps = current_bps.load(Ordering::Relaxed) as f64 / num_chains.max(1) as f64;
+        let bps = f64::from_bits(current_bps.load(Ordering::Relaxed)) / num_chains.max(1) as f64;
         if bps != ticking_at {
             ticking_at = bps;
             interval = if bps > 0.0 {
@@ -850,14 +867,20 @@ async fn run_chain(
                 // latency approaches the target period, a single transient slowdown makes a
                 // chain burst-fire at far above its target rate, which slows other chains down
                 // too, which burst-fires them -- a thundering-herd feedback loop. `Delay` paces
-                // forward from whenever the last tick actually completed instead.
-                new_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                // forward from whenever the last tick actually completed instead. --open-loop
+                // wants exactly the catching up (with one block in flight per chain, a burst
+                // is just back-to-back blocks), since dropping ticks hides the overload.
+                new_interval.set_missed_tick_behavior(if open_loop {
+                    time::MissedTickBehavior::Burst
+                } else {
+                    time::MissedTickBehavior::Delay
+                });
                 Some(new_interval)
             } else {
                 None
             };
         }
-        match &mut interval {
+        let scheduled = match &mut interval {
             Some(interval) => interval.tick().await,
             None => {
                 time::sleep(Duration::from_millis(200)).await;
@@ -871,7 +894,11 @@ async fn run_chain(
         // one huge one, and the cap tracks the (possibly variable) block size. Unused when
         // `process_messages` is false.
         let bundle_cap = max_incoming_bundles_per_block.unwrap_or_else(|| num_tx.saturating_mul(2));
-        let before = Instant::now();
+        let before = if open_loop {
+            scheduled.into_std()
+        } else {
+            Instant::now()
+        };
         let outcome = client
             .propose_and_commit(operations, process_messages, bundle_cap)
             .await;
