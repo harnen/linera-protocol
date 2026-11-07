@@ -885,7 +885,26 @@ async fn run_chain(
             };
         }
         let scheduled = match &mut interval {
-            Some(interval) => interval.tick().await,
+            // Waiting for the next tick also watches the target rate: at a very low rate the
+            // next tick can be minutes away (e.g. a 1 s near-zero dip in a --bps-schedule spread
+            // over thousands of chains), and the chain must pick up a new rate -- or the end of
+            // the run -- when it happens, not when that far-off tick finally fires.
+            Some(interval) => {
+                let rate_changed = async {
+                    loop {
+                        time::sleep(Duration::from_millis(200)).await;
+                        let bps = f64::from_bits(current_bps.load(Ordering::Relaxed))
+                            / num_chains.max(1) as f64;
+                        if bps != ticking_at || shutdown.is_cancelled() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    scheduled = interval.tick() => scheduled,
+                    () = rate_changed => continue,
+                }
+            }
             None => {
                 time::sleep(Duration::from_millis(200)).await;
                 continue;
