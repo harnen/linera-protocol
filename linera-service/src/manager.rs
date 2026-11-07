@@ -55,7 +55,7 @@ const SPARE_FRACTION: f64 = 0.5;
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
 /// How many chain migrations run at the same time.
-const MIGRATION_CONCURRENCY: usize = 32;
+const MIGRATION_CONCURRENCY: usize = 128;
 /// How long shutdown waits for in-flight migrations before draining workers.
 const SHUTDOWN_MIGRATION_WAIT: Duration = Duration::from_secs(30);
 /// How long to wait for a freshly spawned worker to answer its first RPC.
@@ -479,7 +479,7 @@ impl Manager {
     /// Executes one management round: collect load, plan, act.
     async fn round(&mut self) -> anyhow::Result<()> {
         self.reap_children();
-        let loads = self.collect_loads().await;
+        let mut loads = self.collect_loads().await;
         // Per-worker request rates and chain counts, the inputs to every scaling decision.
         info!(
             loads = ?loads
@@ -491,6 +491,18 @@ impl Manager {
         if loads.is_empty() {
             warn!("no worker answered the load poll; skipping round");
             return Ok(());
+        }
+        // Plan on the load as it will be once running migrations land: a worker being filled
+        // must not count as spare capacity (that would block scale-up while a migration off a
+        // saturated worker waits for its queue), nor its sources as still holding those chains.
+        let busy = self.in_flight.lock().expect("in_flight lock").clone();
+        for (chain_id, (from, to)) in &busy {
+            if loads
+                .get(from)
+                .is_some_and(|load| load.chain_rates.contains_key(chain_id))
+            {
+                move_chain_load(&mut loads, *chain_id, *from, *to);
+            }
         }
 
         // Track idle rounds for elastic workers.
@@ -548,7 +560,6 @@ impl Manager {
         // migrations, started in the background (see `in_flight`) so this round ends on time;
         // then drains. A chain still migrating is not moved again, and a worker that is the
         // source or target of a running migration is not drained.
-        let busy = self.in_flight.lock().expect("in_flight lock").clone();
         let busy_workers: BTreeSet<ShardId> =
             busy.values().flat_map(|(from, to)| [*from, *to]).collect();
         let (migrations, others): (Vec<_>, Vec<_>) = actions
