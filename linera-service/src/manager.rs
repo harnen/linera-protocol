@@ -27,11 +27,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::Context as _;
-use futures::StreamExt as _;
 use linera_base::identifiers::ChainId;
 use linera_rpc::{
     config::{NetworkProtocol, ShardId, ValidatorInternalNetworkConfig},
@@ -54,8 +54,10 @@ const SPARE_FRACTION: f64 = 0.5;
 /// When draining a worker, the busiest remaining worker must stay below
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
-/// How many of a round's chain migrations run at the same time.
+/// How many chain migrations run at the same time.
 const MIGRATION_CONCURRENCY: usize = 32;
+/// How long shutdown waits for in-flight migrations before draining workers.
+const SHUTDOWN_MIGRATION_WAIT: Duration = Duration::from_secs(30);
 /// How long to wait for a freshly spawned worker to answer its first RPC.
 const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-request timeout when collecting load reports.
@@ -396,6 +398,12 @@ async fn worker_client(
 pub struct Manager {
     network: ValidatorInternalNetworkConfig,
     config: ManagerConfig,
+    /// Migrations started by earlier rounds and still running, chain -> (from, to). Migrations
+    /// run in the background: off a saturated worker one waits for the chain's queued work,
+    /// tens of seconds under load, and a round that waited for its migrations stalled every
+    /// scaling decision for that long.
+    in_flight: Arc<Mutex<HashMap<ChainId, (ShardId, ShardId)>>>,
+    migration_permits: Arc<tokio::sync::Semaphore>,
     /// Elastic worker processes started (and owned) by this manager.
     children: HashMap<ShardId, Child>,
     /// Consecutive rounds each elastic worker has spent below the low
@@ -429,6 +437,8 @@ impl Manager {
         Ok(Self {
             network,
             config,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            migration_permits: Arc::new(tokio::sync::Semaphore::new(MIGRATION_CONCURRENCY)),
             children: HashMap::new(),
             quiet_rounds: HashMap::new(),
             cooldown: 0,
@@ -534,12 +544,13 @@ impl Manager {
             })
             .collect();
         let mut loads = loads;
-        // Spawns first, so migrations planned onto a new worker find it running; then every
-        // migration of the round concurrently (each chain moves at most once per round, so
-        // they never touch the same chain); then drains, which see the migrations' effect.
-        // Run one after another, migrations made a round last as long as all of them: a
-        // migration off a saturated worker waits for the chain's in-flight work, ~0.4 s under
-        // load, so a round of 128 took about a minute and stalled every scaling decision.
+        // Spawns first, so migrations planned onto a new worker find it running; then the
+        // migrations, started in the background (see `in_flight`) so this round ends on time;
+        // then drains. A chain still migrating is not moved again, and a worker that is the
+        // source or target of a running migration is not drained.
+        let busy = self.in_flight.lock().expect("in_flight lock").clone();
+        let busy_workers: BTreeSet<ShardId> =
+            busy.values().flat_map(|(from, to)| [*from, *to]).collect();
         let (migrations, others): (Vec<_>, Vec<_>) = actions
             .into_iter()
             .partition(|action| matches!(action, Action::Migrate { .. }));
@@ -554,30 +565,37 @@ impl Manager {
                 warn!(?action, %error, "management action failed");
             }
         }
-        let network = &self.network;
-        let results: Vec<_> = futures::stream::iter(migrations.into_iter().filter_map(
-            |action| match action {
-                Action::Migrate { chain_id, from, to } => Some((chain_id, from, to)),
-                _ => None,
-            },
-        ))
-        .map(|(chain_id, from, to)| async move {
-            info!(%chain_id, from, to, "rebalancing chain");
-            let result = migrate_chain(network, chain_id, to, Some(from)).await;
-            (chain_id, from, to, result)
-        })
-        .buffer_unordered(MIGRATION_CONCURRENCY)
-        .collect()
-        .await;
-        for (chain_id, from, to, result) in results {
-            match result {
-                Ok(()) => move_chain_load(&mut loads, chain_id, from, to),
-                Err(error) => {
+        let mut started_workers = BTreeSet::new();
+        for action in migrations {
+            let Action::Migrate { chain_id, from, to } = action else {
+                continue;
+            };
+            if busy.contains_key(&chain_id) {
+                continue;
+            }
+            started_workers.extend([from, to]);
+            self.in_flight
+                .lock()
+                .expect("in_flight lock")
+                .insert(chain_id, (from, to));
+            let network = self.network.clone();
+            let in_flight = self.in_flight.clone();
+            let permits = self.migration_permits.clone();
+            tokio::spawn(async move {
+                let _permit = permits.acquire_owned().await;
+                info!(%chain_id, from, to, "rebalancing chain");
+                if let Err(error) = migrate_chain(&network, chain_id, to, Some(from)).await {
                     warn!(%chain_id, from, to, %error, "management action failed");
                 }
-            }
+                in_flight.lock().expect("in_flight lock").remove(&chain_id);
+            });
         }
         for action in drains {
+            if let Action::DrainWorker { shard } = action {
+                if busy_workers.contains(&shard) || started_workers.contains(&shard) {
+                    continue;
+                }
+            }
             if let Err(error) = self
                 .execute(action.clone(), &mut loads, &draining_this_round)
                 .await
@@ -809,6 +827,14 @@ impl Manager {
 
     /// Drains and stops all elastic workers started by this manager.
     async fn shutdown_drain(&mut self) {
+        // Let running migrations finish first, so a chain is not mid-move onto a worker that
+        // is about to be drained.
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_MIGRATION_WAIT;
+        while !self.in_flight.lock().expect("in_flight lock").is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let shards: Vec<ShardId> = self.children.keys().copied().collect();
         if shards.is_empty() {
             return;
