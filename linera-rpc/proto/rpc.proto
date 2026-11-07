@@ -46,6 +46,12 @@ service ValidatorWorker {
   // chain, then stops accepting requests for it. (admin)
   rpc ReleaseChain(ShardAssignmentUpdate) returns (google.protobuf.Empty);
 
+  // Start taking ownership of a chain before its current owner releases it: the
+  // chain's requests are routed here but held until AcquireChain completes the
+  // handover (or a timeout restores the previous owner), so requests forwarded by
+  // the releasing worker wait instead of failing. (admin)
+  rpc PrepareAcquireChain(ShardAssignmentUpdate) returns (google.protobuf.Empty);
+
   // Take ownership of a chain and persist the new assignment. (admin)
   rpc AcquireChain(ShardAssignmentUpdate) returns (google.protobuf.Empty);
 

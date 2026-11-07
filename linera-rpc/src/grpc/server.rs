@@ -340,7 +340,20 @@ where
     /// Per-chain counters of locally processed requests since the last load
     /// report. Used by the validator manager as its load signal.
     load_tracker: Arc<papaya::HashMap<ChainId, std::sync::atomic::AtomicU64>>,
+    /// Handovers prepared by `prepare_acquire_chain` and not yet completed: sending on the
+    /// channel completes the handover and lets the chain's held requests through.
+    pending_acquires:
+        Arc<std::sync::Mutex<std::collections::HashMap<ChainId, tokio::sync::oneshot::Sender<()>>>>,
+    /// Coalesces writes of the persisted chain-to-shard assignments (see `schedule_persist`).
+    persist_dirty: Arc<std::sync::atomic::AtomicBool>,
+    persist_running: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// How long a prepared handover waits for its `acquire_chain` before restoring the previous
+/// owner and letting the held requests through.
+const PREPARED_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the assignment persister waits to coalesce changes into one write.
+const PERSIST_COALESCE_DELAY: Duration = Duration::from_millis(250);
 
 /// The outcome of routing an incoming request for a chain.
 enum Routed {
@@ -572,6 +585,9 @@ where
             router,
             forward_pool: GrpcConnectionPool::default(),
             load_tracker: Arc::new(papaya::HashMap::new()),
+            pending_acquires: Arc::default(),
+            persist_dirty: Arc::default(),
+            persist_running: Arc::default(),
         };
 
         let seeding_server = grpc_server.clone();
@@ -962,6 +978,40 @@ where
                 Status::internal(format!("failed to write shard assignments: {error}"))
             })?;
         Ok(())
+    }
+
+    /// Persists the assignments in the background, coalescing changes that arrive within
+    /// `PERSIST_COALESCE_DELAY` into one write. The persisted table is only read when a worker
+    /// or proxy starts, so it need not be written before a migration step returns -- writing
+    /// the whole table on every release and acquire put thousands of full-table writes on the
+    /// critical path of concurrent migrations.
+    fn schedule_persist(&self) {
+        use std::sync::atomic::Ordering;
+        self.persist_dirty.store(true, Ordering::SeqCst);
+        if self.persist_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PERSIST_COALESCE_DELAY).await;
+                if server.persist_dirty.swap(false, Ordering::SeqCst) {
+                    if let Err(error) = server.persist_assignments().await {
+                        warn!(%error, "failed to persist shard assignments");
+                        server.persist_dirty.store(true, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                server.persist_running.store(false, Ordering::SeqCst);
+                // A change scheduled after the last check but before the flag was cleared
+                // found the persister still running; take it over.
+                if !server.persist_dirty.load(Ordering::SeqCst)
+                    || server.persist_running.swap(true, Ordering::SeqCst)
+                {
+                    break;
+                }
+            }
+        });
     }
 
     /// Parses and validates a `ShardAssignmentUpdate` message.
@@ -1453,7 +1503,7 @@ where
         // Wait for any remaining (detached) writes and drop the chain's
         // in-memory state; the target worker reloads it from shared storage.
         self.state.drain_chain(chain_id).await;
-        self.persist_assignments().await?;
+        self.schedule_persist();
         info!(%chain_id, to_shard = target_shard, "chain released");
         Ok(Response::new(()))
     }
@@ -1471,8 +1521,66 @@ where
             )));
         }
         info!(%chain_id, shard = self.shard_id, "acquiring chain");
-        self.router.assign(chain_id, target_shard).await;
-        self.persist_assignments().await?;
+        let prepared = self
+            .pending_acquires
+            .lock()
+            .expect("pending_acquires lock")
+            .remove(&chain_id);
+        // The entry already points here, write-locked: releasing it lets the held requests
+        // through. Without a prepared handover (or if its timeout already fired, dropping the
+        // receiver), assign here as before.
+        if !prepared.is_some_and(|complete| complete.send(()).is_ok()) {
+            self.router.assign(chain_id, target_shard).await;
+        }
+        self.schedule_persist();
+        Ok(Response::new(()))
+    }
+
+    #[instrument(target = "grpc_server", skip_all, err, fields(nickname = self.state.nickname()))]
+    async fn prepare_acquire_chain(
+        &self,
+        request: Request<api::ShardAssignmentUpdate>,
+    ) -> Result<Response<()>, Status> {
+        let (chain_id, target_shard) = self.parse_assignment(request.into_inner())?;
+        if target_shard != self.shard_id {
+            return Err(Status::invalid_argument(format!(
+                "prepare-acquire request for shard {target_shard} sent to shard {}",
+                self.shard_id
+            )));
+        }
+        let (complete, completed) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self.pending_acquires.lock().expect("pending_acquires lock");
+            if pending.contains_key(&chain_id) {
+                return Err(Status::failed_precondition(format!(
+                    "a handover of chain {chain_id} to shard {} is already in progress",
+                    self.shard_id
+                )));
+            }
+            pending.insert(chain_id, complete);
+        }
+        info!(%chain_id, shard = self.shard_id, "preparing to acquire chain");
+        // Route the chain here but hold its requests until the source has handed it over:
+        // a request the source forwards meanwhile waits instead of being refused.
+        let (previous, mut guard) = self.router.assign_and_hold(chain_id, self.shard_id).await;
+        let pending_acquires = self.pending_acquires.clone();
+        let shard_id = self.shard_id;
+        tokio::spawn(async move {
+            if tokio::time::timeout(PREPARED_ACQUIRE_TIMEOUT, completed)
+                .await
+                .is_err()
+            {
+                // Never completed (e.g. the release failed): the previous owner still runs the
+                // chain, so route back to it before letting the held requests through.
+                warn!(%chain_id, shard = shard_id, previous, "prepared handover timed out");
+                *guard = previous;
+                pending_acquires
+                    .lock()
+                    .expect("pending_acquires lock")
+                    .remove(&chain_id);
+            }
+            drop(guard);
+        });
         Ok(Response::new(()))
     }
 

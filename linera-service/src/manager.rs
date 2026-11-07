@@ -417,6 +417,16 @@ pub async fn migrate_chain(
         shard_id: to_shard as u64,
     };
 
+    // Step 0: the target starts accepting the chain's requests but holds them until the
+    // handover completes, so requests the source forwards while it releases the chain wait
+    // instead of failing. If the release fails, the target restores the source as the owner
+    // on its own after a timeout.
+    let mut target = worker_client(network, to_shard).await?;
+    target
+        .prepare_acquire_chain(update.clone())
+        .await
+        .context("target worker failed to prepare acquiring the chain")?;
+
     // Step 1: the source worker drains and releases the chain.
     let mut source = worker_client(network, from_shard).await?;
     source
@@ -425,8 +435,7 @@ pub async fn migrate_chain(
         .context("source worker failed to release the chain")?;
     info!("Shard {from_shard} released chain {chain_id}");
 
-    // Step 2: the target worker takes ownership and persists the assignment.
-    let mut target = worker_client(network, to_shard).await?;
+    // Step 2: the target worker completes the handover and persists the assignment.
     target
         .acquire_chain(update.clone())
         .await

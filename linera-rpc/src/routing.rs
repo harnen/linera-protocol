@@ -19,7 +19,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use linera_base::{crypto::ValidatorPublicKey, identifiers::ChainId};
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use crate::config::{default_shard_id, ShardId};
 
@@ -109,6 +109,21 @@ impl ShardRouter {
         let entry = self.entry(chain_id);
         let mut guard = entry.write_owned().await;
         *guard = shard_id;
+    }
+
+    /// Assigns the chain to the given shard and keeps the entry write-locked: until the
+    /// returned guard is dropped, every request for the chain waits (in [`Self::read_guard`])
+    /// instead of being processed or forwarded. Also returns the previous assignment, so the
+    /// caller can restore it before releasing the guard. Used by a migration's target to
+    /// accept the chain's requests before the source has finished handing it over.
+    pub async fn assign_and_hold(
+        &self,
+        chain_id: ChainId,
+        shard_id: ShardId,
+    ) -> (ShardId, OwnedRwLockWriteGuard<ShardId>) {
+        let mut guard = self.entry(chain_id).write_owned().await;
+        let previous = std::mem::replace(&mut *guard, shard_id);
+        (previous, guard)
     }
 
     /// Seeds the router with a persisted set of overrides. Intended for
@@ -272,5 +287,25 @@ mod tests {
         drop(guard);
         migration.await.unwrap();
         assert_eq!(router.shard_for(chain_id).await, default + 1);
+    }
+
+    #[tokio::test]
+    async fn test_held_assignment_makes_requests_wait() {
+        let router = Arc::new(router(4));
+        let chain_id = chain(1);
+        let default = router.default_shard(chain_id);
+        let (previous, held) = router.assign_and_hold(chain_id, default + 1).await;
+        assert_eq!(previous, default);
+
+        let request = {
+            let router = router.clone();
+            tokio::spawn(async move { *router.read_guard(chain_id).await })
+        };
+        // A request for the chain waits while the handover is held...
+        tokio::task::yield_now().await;
+        assert!(!request.is_finished());
+        // ...and then sees the new owner.
+        drop(held);
+        assert_eq!(request.await.unwrap(), default + 1);
     }
 }
