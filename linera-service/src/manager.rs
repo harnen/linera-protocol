@@ -56,6 +56,12 @@ const SPARE_FRACTION: f64 = 0.5;
 /// `SATURATED_GROWTH` instead of trusting the proportional estimate alone.
 const SATURATED_UTILIZATION: f64 = 0.9;
 const SATURATED_GROWTH: f64 = 0.25;
+/// In utilization mode, rebalancing starts only once a worker is this far above the target
+/// (and moves chains only onto workers this far below it). The pool is sized so workers sit at
+/// the target, and measured utilization fluctuates around it: without this deadband every
+/// crossing moved a chain -- about 20,000 migrations per validator in a 400 s run, which stall
+/// chains when the committee needs every live validator for a quorum.
+const REBALANCE_MARGIN: f64 = 0.15;
 /// When draining a worker, the busiest remaining worker must stay below
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
@@ -309,8 +315,11 @@ pub fn plan(
         plan_drains(&mut rates, killable, quiet_rounds, &migration_targets, config, &mut actions);
     }
 
-    // Step 2: greedy rebalancing, hottest chain first.
-    for _ in 0..config.max_migrations_per_round {
+    // Step 2: greedy rebalancing, hottest chain first. In utilization mode with a deadband:
+    // start only above `high * (1 + REBALANCE_MARGIN)`, then move chains until the source is
+    // back at `high`, and only onto workers below `high * (1 - REBALANCE_MARGIN)`.
+    let margin = if config.target_utilization.is_some() { REBALANCE_MARGIN } else { 0.0 };
+    for round_move in 0..config.max_migrations_per_round {
         if rates.len() < 2 {
             break;
         }
@@ -318,7 +327,8 @@ pub fn plan(
             .iter()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .expect("rates is non-empty");
-        if source_rate <= config.high_watermark {
+        let trigger = if round_move == 0 { 1.0 + margin } else { 1.0 };
+        if source_rate <= config.high_watermark * trigger {
             break;
         }
         let (&target, &target_rate) = rates
@@ -326,6 +336,9 @@ pub fn plan(
             .filter(|(shard, _)| **shard != source)
             .min_by(|a, b| a.1.total_cmp(b.1))
             .expect("rates has at least two entries");
+        if target_rate >= config.high_watermark * (1.0 - margin) {
+            break;
+        }
         // Pick the hottest chain whose move strictly reduces the imbalance.
         // (This also rejects moves that would just swap the roles of the two
         // workers, preventing ping-pong migrations.)
@@ -1309,6 +1322,28 @@ mod tests {
         assert!(actions
             .iter()
             .all(|action| !matches!(action, Action::SpawnWorker { .. })));
+    }
+
+    #[test]
+    fn test_utilization_rebalancing_deadband() {
+        // Around the 0.65 target (650): a worker at 700 is within the deadband, no move.
+        let near = BTreeMap::from([
+            (0, load(&[(chain(0), 400.0), (chain(1), 300.0)])),
+            (1, load(&[(chain(2), 600.0)])),
+        ]);
+        let moves = |loads: &BTreeMap<ShardId, WorkerLoad>| {
+            plan(loads, &[], &BTreeSet::new(), &HashMap::new(), &utilization_config(0.65, 8))
+                .iter()
+                .filter(|action| matches!(action, Action::Migrate { .. }))
+                .count()
+        };
+        assert_eq!(moves(&near), 0);
+        // Well above it, with a worker well below, chains move.
+        let far = BTreeMap::from([
+            (0, load(&[(chain(0), 400.0), (chain(1), 300.0), (chain(3), 200.0)])),
+            (1, load(&[(chain(2), 300.0)])),
+        ]);
+        assert!(moves(&far) > 0);
     }
 
     #[test]
