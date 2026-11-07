@@ -31,6 +31,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use linera_base::identifiers::ChainId;
 use linera_rpc::{
     config::{NetworkProtocol, ShardId, ValidatorInternalNetworkConfig},
@@ -53,6 +54,8 @@ const SPARE_FRACTION: f64 = 0.5;
 /// When draining a worker, the busiest remaining worker must stay below
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
+/// How many of a round's chain migrations run at the same time.
+const MIGRATION_CONCURRENCY: usize = 32;
 /// How long to wait for a freshly spawned worker to answer its first RPC.
 const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-request timeout when collecting load reports.
@@ -531,7 +534,50 @@ impl Manager {
             })
             .collect();
         let mut loads = loads;
-        for action in actions {
+        // Spawns first, so migrations planned onto a new worker find it running; then every
+        // migration of the round concurrently (each chain moves at most once per round, so
+        // they never touch the same chain); then drains, which see the migrations' effect.
+        // Run one after another, migrations made a round last as long as all of them: a
+        // migration off a saturated worker waits for the chain's in-flight work, ~0.4 s under
+        // load, so a round of 128 took about a minute and stalled every scaling decision.
+        let (migrations, others): (Vec<_>, Vec<_>) = actions
+            .into_iter()
+            .partition(|action| matches!(action, Action::Migrate { .. }));
+        let (spawns, drains): (Vec<_>, Vec<_>) = others
+            .into_iter()
+            .partition(|action| matches!(action, Action::SpawnWorker { .. }));
+        for action in spawns {
+            if let Err(error) = self
+                .execute(action.clone(), &mut loads, &draining_this_round)
+                .await
+            {
+                warn!(?action, %error, "management action failed");
+            }
+        }
+        let network = &self.network;
+        let results: Vec<_> = futures::stream::iter(migrations.into_iter().filter_map(
+            |action| match action {
+                Action::Migrate { chain_id, from, to } => Some((chain_id, from, to)),
+                _ => None,
+            },
+        ))
+        .map(|(chain_id, from, to)| async move {
+            info!(%chain_id, from, to, "rebalancing chain");
+            let result = migrate_chain(network, chain_id, to, Some(from)).await;
+            (chain_id, from, to, result)
+        })
+        .buffer_unordered(MIGRATION_CONCURRENCY)
+        .collect()
+        .await;
+        for (chain_id, from, to, result) in results {
+            match result {
+                Ok(()) => move_chain_load(&mut loads, chain_id, from, to),
+                Err(error) => {
+                    warn!(%chain_id, from, to, %error, "management action failed");
+                }
+            }
+        }
+        for action in drains {
             if let Err(error) = self
                 .execute(action.clone(), &mut loads, &draining_this_round)
                 .await
