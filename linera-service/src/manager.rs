@@ -55,7 +55,7 @@ const SPARE_FRACTION: f64 = 0.5;
 /// longer shows the demand behind it, so scale-up grows the pool by at least
 /// `SATURATED_GROWTH` instead of trusting the proportional estimate alone.
 const SATURATED_UTILIZATION: f64 = 0.9;
-const SATURATED_GROWTH: f64 = 0.5;
+const SATURATED_GROWTH: f64 = 0.25;
 /// When draining a worker, the busiest remaining worker must stay below
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
@@ -166,6 +166,15 @@ pub enum Action {
     },
 }
 
+/// Utilization mode: how many workers the given load (in thousandths of a worker)
+/// needs at the target utilization.
+fn desired_workers<'a>(rates: impl Iterator<Item = &'a f64>, target: f64) -> usize {
+    let total = rates.sum::<f64>() / 1000.0;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
+    let desired = (total / target).ceil() as usize;
+    desired.max(1)
+}
+
 /// Plans management actions from the current per-worker load.
 ///
 /// `loads` contains the workers that answered the last load poll. Slots in
@@ -198,9 +207,7 @@ pub fn plan(
         // (rates are in thousandths of a worker), or, if some worker is saturated and so hides
         // the real demand, at least SATURATED_GROWTH more than now.
         let active = rates.len();
-        let total = rates.values().sum::<f64>() / 1000.0;
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
-        let mut desired = (total / target).ceil() as usize;
+        let mut desired = desired_workers(rates.values(), target);
         if rates.values().any(|rate| *rate > SATURATED_UTILIZATION * 1000.0) {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
             let grown = (active as f64 * (1.0 + SATURATED_GROWTH)).ceil() as usize;
@@ -275,9 +282,24 @@ pub fn plan(
     // Step 3: scale down elastic workers that have been idle long enough,
     // capped at max_drains_per_round -- see its doc comment for why this cap
     // exists (draining is not naturally self-limiting the way scale-up is).
+    // In utilization mode, proportional: the pool's surplus over what the load needs at the
+    // target, least-loaded workers first, once the pool has been too large for
+    // `scale_down_rounds` (the caller then sets every elastic worker's quiet count to that).
+    // Otherwise, every worker that is itself below the low watermark.
     let mut drains_planned = 0;
-    for shard in killable {
-        if drains_planned >= config.max_drains_per_round {
+    let mut surplus = match config.target_utilization {
+        Some(target) => rates
+            .len()
+            .saturating_sub(desired_workers(rates.values(), target)),
+        None => usize::MAX,
+    };
+    let mut candidates: Vec<ShardId> = killable.iter().copied().collect();
+    candidates.sort_by(|a, b| {
+        let rate = |shard| rates.get(shard).copied().unwrap_or(0.0);
+        rate(a).total_cmp(&rate(b))
+    });
+    for shard in &candidates {
+        if drains_planned >= config.max_drains_per_round || surplus == 0 {
             break;
         }
         if migration_targets.contains(shard) {
@@ -286,7 +308,7 @@ pub fn plan(
         let Some(&rate) = rates.get(shard) else {
             continue;
         };
-        if rate > config.low_watermark {
+        if config.target_utilization.is_none() && rate > config.low_watermark {
             continue;
         }
         if quiet_rounds.get(shard).copied().unwrap_or(0) < config.scale_down_rounds {
@@ -305,6 +327,7 @@ pub fn plan(
         actions.push(Action::DrainWorker { shard: *shard });
         rates.remove(shard);
         drains_planned += 1;
+        surplus -= 1;
     }
 
     actions
@@ -450,6 +473,8 @@ pub struct Manager {
     migration_permits: Arc<tokio::sync::Semaphore>,
     /// Each worker's CPU time and the time it was read, from the previous round.
     previous_cpu: HashMap<ShardId, (u64, std::time::Instant)>,
+    /// Utilization mode: consecutive rounds in which the pool was larger than the load needs.
+    oversized_rounds: usize,
     /// Elastic worker processes started (and owned) by this manager.
     children: HashMap<ShardId, Child>,
     /// Consecutive rounds each elastic worker has spent below the low
@@ -489,6 +514,7 @@ impl Manager {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             migration_permits,
             previous_cpu: HashMap::new(),
+            oversized_rounds: 0,
             children: HashMap::new(),
             quiet_rounds: HashMap::new(),
             cooldown: 0,
@@ -598,14 +624,23 @@ impl Manager {
             }
         }
 
-        // Track idle rounds for elastic workers.
+        // Track idle rounds for elastic workers. In utilization mode, the pool as a whole: how
+        // many consecutive rounds it has been larger than the load needs.
         let num_base = self.network.num_base_shards();
-        for (shard, load) in &loads {
-            if *shard >= num_base {
-                if load.total() <= config.low_watermark {
-                    *self.quiet_rounds.entry(*shard).or_insert(0) += 1;
-                } else {
-                    self.quiet_rounds.insert(*shard, 0);
+        if let Some(target) = config.target_utilization {
+            let desired = desired_workers(loads.values().flat_map(|load| load.chain_rates.values()), target);
+            self.oversized_rounds = if loads.len() > desired { self.oversized_rounds + 1 } else { 0 };
+            for shard in loads.keys().filter(|shard| **shard >= num_base) {
+                self.quiet_rounds.insert(*shard, self.oversized_rounds);
+            }
+        } else {
+            for (shard, load) in &loads {
+                if *shard >= num_base {
+                    if load.total() <= config.low_watermark {
+                        *self.quiet_rounds.entry(*shard).or_insert(0) += 1;
+                    } else {
+                        self.quiet_rounds.insert(*shard, 0);
+                    }
                 }
             }
         }
@@ -1103,18 +1138,15 @@ mod tests {
     }
 
     #[test]
-    fn test_utilization_saturated_grows_by_half_capped() {
-        // Saturated workers hide the demand: grow by at least half, capped per round.
-        let loads = BTreeMap::from([
-            (0, load(&[(chain(0), 990.0)])),
-            (1, load(&[(chain(1), 980.0)])),
-            (2, load(&[(chain(2), 970.0)])),
-            (3, load(&[(chain(3), 960.0)])),
-        ]);
+    fn test_utilization_saturated_grows_by_a_quarter_capped() {
+        // Saturated workers hide the demand: grow by at least a quarter, capped per round.
+        let loads: BTreeMap<_, _> = (0..8u8)
+            .map(|i| (usize::from(i), load(&[(chain(i), 950.0)])))
+            .collect();
         let spawns = |max_spawns| {
             plan(
                 &loads,
-                &[4, 5, 6, 7, 8, 9, 10, 11],
+                &[8, 9, 10, 11, 12, 13],
                 &BTreeSet::new(),
                 &HashMap::new(),
                 &utilization_config(0.95, max_spawns),
@@ -1123,9 +1155,37 @@ mod tests {
             .filter(|action| matches!(action, Action::SpawnWorker { .. }))
             .count()
         };
-        // 3.9 workers' worth at 0.95 needs 5, but saturation asks for at least 6.
+        // 7.6 workers' worth at 0.95 needs 8 (no more than now), but saturation asks for 10.
         assert_eq!(spawns(8), 2);
         assert_eq!(spawns(1), 1);
+    }
+
+    #[test]
+    fn test_utilization_drains_surplus_least_loaded_first() {
+        // 0.6 workers' worth of load at a 0.5 target needs 2 of the 5 workers: drain 3, the
+        // least-loaded elastic ones, once the pool has been too large long enough.
+        let loads = BTreeMap::from([
+            (0, load(&[(chain(0), 150.0)])),
+            (1, load(&[(chain(1), 150.0)])),
+            (2, load(&[(chain(2), 100.0)])),
+            (3, load(&[(chain(3), 50.0)])),
+            (4, load(&[(chain(4), 150.0)])),
+        ]);
+        let killable = BTreeSet::from([2, 3, 4]);
+        let quiet = HashMap::from([(2, 3), (3, 3), (4, 3)]);
+        let drained: Vec<_> = plan(&loads, &[], &killable, &quiet, &utilization_config(0.5, 8))
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::DrainWorker { shard } => Some(shard),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drained, vec![3, 2, 4]);
+        // Not before the pool has been too large for scale_down_rounds.
+        let quiet = HashMap::from([(2, 2), (3, 2), (4, 2)]);
+        assert!(plan(&loads, &[], &killable, &quiet, &utilization_config(0.5, 8))
+            .iter()
+            .all(|action| !matches!(action, Action::DrainWorker { .. })));
     }
 
     #[test]
