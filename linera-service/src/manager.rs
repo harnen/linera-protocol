@@ -502,6 +502,10 @@ pub struct Manager {
     previous_cpu: HashMap<ShardId, (u64, std::time::Instant)>,
     /// Utilization mode: consecutive rounds in which the pool was larger than the load needs.
     oversized_rounds: usize,
+    /// Elastic workers being drained in the background: their chains are migrating away and
+    /// the process is stopped once that is done. Until then they are neither planned on nor
+    /// treated as free slots.
+    draining: Arc<Mutex<BTreeSet<ShardId>>>,
     /// Elastic worker processes started (and owned) by this manager.
     children: HashMap<ShardId, Child>,
     /// Consecutive rounds each elastic worker has spent below the low
@@ -542,6 +546,7 @@ impl Manager {
             migration_permits,
             previous_cpu: HashMap::new(),
             oversized_rounds: 0,
+            draining: Arc::new(Mutex::new(BTreeSet::new())),
             children: HashMap::new(),
             quiet_rounds: HashMap::new(),
             cooldown: 0,
@@ -606,6 +611,8 @@ impl Manager {
             warn!("no worker answered the load poll; skipping round");
             return Ok(());
         }
+        let draining = self.draining.lock().expect("draining lock").clone();
+        loads.retain(|shard, _| !draining.contains(shard));
         // Utilization mode: rescale each worker's chain rates to thousandths of its measured
         // utilization (CPU time used since the previous round / elapsed time / cores), so the
         // watermarks and the rebalancing below work in utilization. A worker without a previous
@@ -679,7 +686,7 @@ impl Manager {
             let inactive_elastic: Vec<ShardId> =
                 if self.config.target_utilization.is_some() && self.config.spawn_command.is_some() {
                     (num_base..self.network.shards.len())
-                        .filter(|shard| !loads.contains_key(shard))
+                        .filter(|shard| !loads.contains_key(shard) && !draining.contains(shard))
                         .collect()
                 } else {
                     Vec::new()
@@ -688,7 +695,7 @@ impl Manager {
         } else {
             let inactive_elastic: Vec<ShardId> = if self.config.spawn_command.is_some() {
                 (num_base..self.network.shards.len())
-                    .filter(|shard| !loads.contains_key(shard))
+                    .filter(|shard| !loads.contains_key(shard) && !draining.contains(shard))
                     .collect()
             } else {
                 Vec::new()
@@ -859,7 +866,7 @@ impl Manager {
                 Ok(())
             }
             Action::DrainWorker { shard } => {
-                self.drain_worker(shard, loads, draining_this_round).await?;
+                self.start_drain(shard, loads, draining_this_round).await?;
                 self.cooldown = self.config.cooldown_rounds;
                 Ok(())
             }
@@ -911,6 +918,75 @@ impl Manager {
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Starts draining an elastic worker without blocking the round: its chains' targets are
+    /// chosen now (as in `drain_worker`), the migrations run concurrently in the background
+    /// with the other migrations (see `in_flight`), and the process is stopped once they are
+    /// all done. A round that drained synchronously waited for every chain of the worker one
+    /// after another -- minutes when the committee is slow -- and made no decision meanwhile.
+    async fn start_drain(
+        &mut self,
+        shard: ShardId,
+        loads: &mut BTreeMap<ShardId, WorkerLoad>,
+        draining_this_round: &BTreeSet<ShardId>,
+    ) -> anyhow::Result<()> {
+        info!(shard, "draining elastic worker");
+        let mut client = worker_client(&self.network, shard).await?;
+        let assignments = client
+            .list_shard_assignments(())
+            .await
+            .context("failed to list the worker's chain assignments")?
+            .into_inner();
+        let mut moves = Vec::new();
+        for entry in assignments.entries {
+            if usize::try_from(entry.shard_id) != Ok(shard) {
+                continue;
+            }
+            let Some(chain_id) = entry.chain_id.and_then(|id| ChainId::try_from(id).ok()) else {
+                continue;
+            };
+            let target = self.pick_drain_target(loads, draining_this_round, shard, chain_id);
+            move_chain_load(loads, chain_id, shard, target);
+            moves.push((chain_id, target));
+        }
+        {
+            let mut in_flight = self.in_flight.lock().expect("in_flight lock");
+            for (chain_id, target) in &moves {
+                in_flight.insert(*chain_id, (shard, *target));
+            }
+        }
+        self.draining.lock().expect("draining lock").insert(shard);
+        self.quiet_rounds.remove(&shard);
+        let child = self.children.remove(&shard);
+        let network = self.network.clone();
+        let in_flight = self.in_flight.clone();
+        let draining = self.draining.clone();
+        let permits = self.migration_permits.clone();
+        tokio::spawn(async move {
+            futures::future::join_all(moves.into_iter().map(|(chain_id, target)| {
+                let network = network.clone();
+                let in_flight = in_flight.clone();
+                let permits = permits.clone();
+                async move {
+                    let _permit = permits.acquire_owned().await;
+                    if let Err(error) = migrate_chain(&network, chain_id, target, Some(shard)).await {
+                        warn!(%chain_id, %error, "failed to migrate chain off drained worker");
+                    }
+                    in_flight.lock().expect("in_flight lock").remove(&chain_id);
+                }
+            }))
+            .await;
+            if let Some(mut child) = child {
+                if let Err(error) = child.kill().await {
+                    warn!(shard, %error, "failed to stop elastic worker process");
+                } else {
+                    info!(shard, "elastic worker stopped");
+                }
+            }
+            draining.lock().expect("draining lock").remove(&shard);
+        });
+        Ok(())
     }
 
     /// Migrates all chains off an elastic worker, then stops its process.
