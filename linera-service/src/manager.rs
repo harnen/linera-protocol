@@ -166,120 +166,17 @@ pub enum Action {
     },
 }
 
-/// Utilization mode: how many workers the given load (in thousandths of a worker)
-/// needs at the target utilization.
-fn desired_workers<'a>(rates: impl Iterator<Item = &'a f64>, target: f64) -> usize {
-    let total = rates.sum::<f64>() / 1000.0;
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
-    let desired = (total / target).ceil() as usize;
-    desired.max(1)
-}
-
-/// Plans management actions from the current per-worker load.
-///
-/// `loads` contains the workers that answered the last load poll. Slots in
-/// `inactive_elastic` may be activated by a `SpawnWorker` action; workers in
-/// `killable` may be shut down by a `DrainWorker` action once they have been
-/// idle for `config.scale_down_rounds` rounds (per `quiet_rounds`). The caller
-/// enforces cooldowns by passing empty `inactive_elastic`/`killable` sets.
-pub fn plan(
-    loads: &BTreeMap<ShardId, WorkerLoad>,
-    inactive_elastic: &[ShardId],
+/// Plans the scale-down part of `plan` (see the comments inside), removing the drained workers
+/// from `rates` so that later planning no longer counts them.
+fn plan_drains(
+    rates: &mut BTreeMap<ShardId, f64>,
     killable: &BTreeSet<ShardId>,
     quiet_rounds: &HashMap<ShardId, usize>,
+    migration_targets: &BTreeSet<ShardId>,
     config: &ManagerConfig,
-) -> Vec<Action> {
-    let mut actions = Vec::new();
-    // Simulated per-worker rates, updated as migrations are planned.
-    let mut rates: BTreeMap<ShardId, f64> = loads
-        .iter()
-        .map(|(shard, load)| (*shard, load.total()))
-        .collect();
-    // Chains already planned for migration this round; a chain moves at most
-    // once per round.
-    let mut moved_chains = BTreeSet::new();
-    // Workers receiving migrations this round must not be drained this round.
-    let mut migration_targets = BTreeSet::new();
-
-    // Step 1: scale up.
-    if let Some(target) = config.target_utilization {
-        // Proportional: as many workers as the total load needs at the target utilization
-        // (rates are in thousandths of a worker), or, if some worker is saturated and so hides
-        // the real demand, at least SATURATED_GROWTH more than now.
-        let active = rates.len();
-        let mut desired = desired_workers(rates.values(), target);
-        if rates.values().any(|rate| *rate > SATURATED_UTILIZATION * 1000.0) {
-            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
-            let grown = (active as f64 * (1.0 + SATURATED_GROWTH)).ceil() as usize;
-            desired = desired.max(grown);
-        }
-        let to_spawn = desired
-            .saturating_sub(active)
-            .min(config.max_spawns_per_round);
-        for shard in inactive_elastic.iter().take(to_spawn) {
-            actions.push(Action::SpawnWorker { shard: *shard });
-            rates.insert(*shard, 0.0);
-        }
-    } else {
-        // One worker at a time, when someone is overloaded and nobody has spare capacity.
-        let overloaded = rates.values().any(|rate| *rate > config.high_watermark);
-        let has_spare = rates
-            .values()
-            .any(|rate| *rate < config.high_watermark * SPARE_FRACTION);
-        if overloaded && !has_spare {
-            if let Some(shard) = inactive_elastic.first() {
-                actions.push(Action::SpawnWorker { shard: *shard });
-                // Plan migrations onto the new worker right away.
-                rates.insert(*shard, 0.0);
-            }
-        }
-    }
-
-    // Step 2: greedy rebalancing, hottest chain first.
-    for _ in 0..config.max_migrations_per_round {
-        if rates.len() < 2 {
-            break;
-        }
-        let (&source, &source_rate) = rates
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .expect("rates is non-empty");
-        if source_rate <= config.high_watermark {
-            break;
-        }
-        let (&target, &target_rate) = rates
-            .iter()
-            .filter(|(shard, _)| **shard != source)
-            .min_by(|a, b| a.1.total_cmp(b.1))
-            .expect("rates has at least two entries");
-        // Pick the hottest chain whose move strictly reduces the imbalance.
-        // (This also rejects moves that would just swap the roles of the two
-        // workers, preventing ping-pong migrations.)
-        let candidate = loads.get(&source).and_then(|load| {
-            load.chain_rates
-                .iter()
-                .filter(|(chain_id, rate)| {
-                    !moved_chains.contains(*chain_id)
-                        && **rate > 0.0
-                        && target_rate + **rate < source_rate - **rate
-                })
-                .max_by(|a, b| a.1.total_cmp(b.1))
-        });
-        let Some((&chain_id, &chain_rate)) = candidate else {
-            break;
-        };
-        actions.push(Action::Migrate {
-            chain_id,
-            from: source,
-            to: target,
-        });
-        moved_chains.insert(chain_id);
-        migration_targets.insert(target);
-        *rates.get_mut(&source).expect("source is present") -= chain_rate;
-        *rates.get_mut(&target).expect("target is present") += chain_rate;
-    }
-
-    // Step 3: scale down elastic workers that have been idle long enough,
+    actions: &mut Vec<Action>,
+) {
+    // Scale down elastic workers that have been idle long enough,
     // capped at max_drains_per_round -- see its doc comment for why this cap
     // exists (draining is not naturally self-limiting the way scale-up is).
     // In utilization mode, proportional: the pool's surplus over what the load needs at the
@@ -328,6 +225,136 @@ pub fn plan(
         rates.remove(shard);
         drains_planned += 1;
         surplus -= 1;
+    }
+
+}
+
+/// Utilization mode: how many workers the given load (in thousandths of a worker)
+/// needs at the target utilization.
+fn desired_workers<'a>(rates: impl Iterator<Item = &'a f64>, target: f64) -> usize {
+    let total = rates.sum::<f64>() / 1000.0;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
+    let desired = (total / target).ceil() as usize;
+    desired.max(1)
+}
+
+/// Plans management actions from the current per-worker load.
+///
+/// `loads` contains the workers that answered the last load poll. Slots in
+/// `inactive_elastic` may be activated by a `SpawnWorker` action; workers in
+/// `killable` may be shut down by a `DrainWorker` action once they have been
+/// idle for `config.scale_down_rounds` rounds (per `quiet_rounds`). The caller
+/// enforces cooldowns by passing empty `inactive_elastic`/`killable` sets.
+pub fn plan(
+    loads: &BTreeMap<ShardId, WorkerLoad>,
+    inactive_elastic: &[ShardId],
+    killable: &BTreeSet<ShardId>,
+    quiet_rounds: &HashMap<ShardId, usize>,
+    config: &ManagerConfig,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    // Simulated per-worker rates, updated as migrations are planned.
+    let mut rates: BTreeMap<ShardId, f64> = loads
+        .iter()
+        .map(|(shard, load)| (*shard, load.total()))
+        .collect();
+    // Chains already planned for migration this round; a chain moves at most
+    // once per round.
+    let mut moved_chains = BTreeSet::new();
+    // Workers receiving migrations this round must not be drained this round.
+    let mut migration_targets = BTreeSet::new();
+
+    // Step 1: scale up.
+    if let Some(target) = config.target_utilization {
+        // Proportional: as many workers as the total load needs at the target utilization
+        // (rates are in thousandths of a worker), or, if some worker is saturated and so hides
+        // the real demand, at least SATURATED_GROWTH more than now.
+        let active = rates.len();
+        let mut desired = desired_workers(rates.values(), target);
+        // Growth on saturation only while no worker has spare capacity: a half-empty worker
+        // (typically one still being filled by migrations) is capacity already on its way.
+        let has_spare = rates
+            .values()
+            .any(|rate| *rate < config.high_watermark * SPARE_FRACTION);
+        if !has_spare && rates.values().any(|rate| *rate > SATURATED_UTILIZATION * 1000.0) {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
+            let grown = (active as f64 * (1.0 + SATURATED_GROWTH)).ceil() as usize;
+            desired = desired.max(grown);
+        }
+        let to_spawn = desired
+            .saturating_sub(active)
+            .min(config.max_spawns_per_round);
+        for shard in inactive_elastic.iter().take(to_spawn) {
+            actions.push(Action::SpawnWorker { shard: *shard });
+            rates.insert(*shard, 0.0);
+        }
+    } else {
+        // One worker at a time, when someone is overloaded and nobody has spare capacity.
+        let overloaded = rates.values().any(|rate| *rate > config.high_watermark);
+        let has_spare = rates
+            .values()
+            .any(|rate| *rate < config.high_watermark * SPARE_FRACTION);
+        if overloaded && !has_spare {
+            if let Some(shard) = inactive_elastic.first() {
+                actions.push(Action::SpawnWorker { shard: *shard });
+                // Plan migrations onto the new worker right away.
+                rates.insert(*shard, 0.0);
+            }
+        }
+    }
+
+    // In utilization mode the surplus workers are chosen before rebalancing, so that no chain
+    // is moved onto a worker that is about to be drained.
+    if config.target_utilization.is_some() {
+        plan_drains(&mut rates, killable, quiet_rounds, &migration_targets, config, &mut actions);
+    }
+
+    // Step 2: greedy rebalancing, hottest chain first.
+    for _ in 0..config.max_migrations_per_round {
+        if rates.len() < 2 {
+            break;
+        }
+        let (&source, &source_rate) = rates
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .expect("rates is non-empty");
+        if source_rate <= config.high_watermark {
+            break;
+        }
+        let (&target, &target_rate) = rates
+            .iter()
+            .filter(|(shard, _)| **shard != source)
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .expect("rates has at least two entries");
+        // Pick the hottest chain whose move strictly reduces the imbalance.
+        // (This also rejects moves that would just swap the roles of the two
+        // workers, preventing ping-pong migrations.)
+        let candidate = loads.get(&source).and_then(|load| {
+            load.chain_rates
+                .iter()
+                .filter(|(chain_id, rate)| {
+                    !moved_chains.contains(*chain_id)
+                        && **rate > 0.0
+                        && target_rate + **rate < source_rate - **rate
+                })
+                .max_by(|a, b| a.1.total_cmp(b.1))
+        });
+        let Some((&chain_id, &chain_rate)) = candidate else {
+            break;
+        };
+        actions.push(Action::Migrate {
+            chain_id,
+            from: source,
+            to: target,
+        });
+        moved_chains.insert(chain_id);
+        migration_targets.insert(target);
+        *rates.get_mut(&source).expect("source is present") -= chain_rate;
+        *rates.get_mut(&target).expect("target is present") += chain_rate;
+    }
+
+    if config.target_utilization.is_none() {
+        plan_drains(&mut rates, killable, quiet_rounds, &migration_targets, config, &mut actions);
     }
 
     actions
@@ -695,10 +722,11 @@ impl Manager {
         let mut loads = loads;
         // Spawns first, so migrations planned onto a new worker find it running; then the
         // migrations, started in the background (see `in_flight`) so this round ends on time;
-        // then drains. A chain still migrating is not moved again, and a worker that is the
-        // source or target of a running migration is not drained.
-        let busy_workers: BTreeSet<ShardId> =
-            busy.values().flat_map(|(from, to)| [*from, *to]).collect();
+        // then drains. A chain still migrating is not moved again, and a worker that a running
+        // migration is moving a chain onto is not drained.
+        // A worker receiving a running migration must not be drained (the chain could land on
+        // it after it stopped); one only sending chains away can be.
+        let busy_workers: BTreeSet<ShardId> = busy.values().map(|(_, to)| *to).collect();
         let (migrations, others): (Vec<_>, Vec<_>) = actions
             .into_iter()
             .partition(|action| matches!(action, Action::Migrate { .. }));
@@ -721,7 +749,7 @@ impl Manager {
             if busy.contains_key(&chain_id) {
                 continue;
             }
-            started_workers.extend([from, to]);
+            started_workers.insert(to);
             self.in_flight
                 .lock()
                 .expect("in_flight lock")
@@ -1158,6 +1186,27 @@ mod tests {
         // 7.6 workers' worth at 0.95 needs 8 (no more than now), but saturation asks for 10.
         assert_eq!(spawns(8), 2);
         assert_eq!(spawns(1), 1);
+    }
+
+    #[test]
+    fn test_utilization_no_saturated_growth_while_a_worker_is_being_filled() {
+        // Two saturated workers and a new one still nearly empty: 2.0 workers' worth at 0.95
+        // needs 3, which already exist, so nothing is started despite the saturation.
+        let loads = BTreeMap::from([
+            (0, load(&[(chain(0), 600.0), (chain(1), 380.0)])),
+            (1, load(&[(chain(2), 600.0), (chain(3), 370.0)])),
+            (2, load(&[(chain(4), 50.0)])),
+        ]);
+        let actions = plan(
+            &loads,
+            &[3, 4, 5],
+            &BTreeSet::new(),
+            &HashMap::new(),
+            &utilization_config(0.95, 8),
+        );
+        assert!(actions
+            .iter()
+            .all(|action| !matches!(action, Action::SpawnWorker { .. })));
     }
 
     #[test]
