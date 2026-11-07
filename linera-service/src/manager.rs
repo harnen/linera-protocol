@@ -59,8 +59,6 @@ const SATURATED_GROWTH: f64 = 0.5;
 /// When draining a worker, the busiest remaining worker must stay below
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
-/// How many chain migrations run at the same time.
-const MIGRATION_CONCURRENCY: usize = 128;
 /// How long shutdown waits for in-flight migrations before draining workers.
 const SHUTDOWN_MIGRATION_WAIT: Duration = Duration::from_secs(30);
 /// How long to wait for a freshly spawned worker to answer its first RPC.
@@ -106,6 +104,10 @@ pub struct ManagerConfig {
     pub target_utilization: Option<f64>,
     /// Maximum number of elastic workers started in one round (utilization mode only).
     pub max_spawns_per_round: usize,
+    /// How many chain migrations run at the same time. A migration off a saturated worker
+    /// mostly waits for the chain's queued work, so throughput is about this number divided by
+    /// that worker's queueing delay.
+    pub migration_concurrency: usize,
 }
 
 /// The load observed on one worker during the last round.
@@ -478,11 +480,14 @@ impl Manager {
                  than the number of shards to allow spawning workers)"
             );
         }
+        let migration_permits = Arc::new(tokio::sync::Semaphore::new(
+            config.migration_concurrency.max(1),
+        ));
         Ok(Self {
             network,
             config,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            migration_permits: Arc::new(tokio::sync::Semaphore::new(MIGRATION_CONCURRENCY)),
+            migration_permits,
             previous_cpu: HashMap::new(),
             children: HashMap::new(),
             quiet_rounds: HashMap::new(),
@@ -994,6 +999,7 @@ mod tests {
             spawn_command: Some(vec!["true".to_string()]),
             target_utilization: None,
             max_spawns_per_round: 1,
+            migration_concurrency: 8,
         }
     }
 

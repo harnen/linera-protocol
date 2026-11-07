@@ -614,6 +614,10 @@ enum ServerCommand {
         #[arg(long, default_value_t = 8)]
         max_spawns_per_round: usize,
 
+        /// How many chain migrations run at the same time.
+        #[arg(long, default_value_t = 128)]
+        migration_concurrency: usize,
+
         /// Command used to start the worker for an elastic shard slot; every
         /// occurrence of `{shard}` is replaced by the shard number, e.g.
         /// `"linera-server run --server server.json --storage ... --shard {shard}"`.
@@ -866,6 +870,7 @@ async fn run(options: ServerOptions) {
             cooldown_rounds,
             target_utilization,
             max_spawns_per_round,
+            migration_concurrency,
             spawn_command,
         } => {
             let server_config: ValidatorServerConfig =
@@ -882,6 +887,7 @@ async fn run(options: ServerOptions) {
                     .map(|command| command.split_whitespace().map(String::from).collect()),
                 target_utilization,
                 max_spawns_per_round,
+                migration_concurrency,
             };
             let manager =
                 linera_service::manager::Manager::new(server_config.internal_network, config)
