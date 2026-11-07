@@ -524,8 +524,8 @@ async fn run(args: Args) -> Result<()> {
                             .iter()
                             .rev()
                             .find(|(offset, _)| (*offset as f64) <= elapsed)
-                            .map_or(0, |(_, bps)| *bps);
-                        current_bps.store((bps as f64).to_bits(), Ordering::Relaxed);
+                            .map_or(0.0, |(_, bps)| *bps);
+                        current_bps.store(bps.to_bits(), Ordering::Relaxed);
                     }
                 }
             }
@@ -651,7 +651,7 @@ async fn run(args: Args) -> Result<()> {
 
 /// Parses a `--bps-schedule` spec ("offset_seconds:bps,offset_seconds:bps,...") into a
 /// sorted list of breakpoints. Must be non-empty and start at offset 0.
-fn parse_bps_schedule(spec: &str) -> Result<Vec<(u64, usize)>> {
+fn parse_bps_schedule(spec: &str) -> Result<Vec<(u64, f64)>> {
     let mut schedule = Vec::new();
     for part in spec.split(',') {
         let (offset_str, bps_str) = part
@@ -660,9 +660,13 @@ fn parse_bps_schedule(spec: &str) -> Result<Vec<(u64, usize)>> {
         let offset: u64 = offset_str
             .parse()
             .with_context(|| format!("invalid offset in --bps-schedule entry {part:?}"))?;
-        let bps: usize = bps_str
+        let bps: f64 = bps_str
             .parse()
             .with_context(|| format!("invalid bps in --bps-schedule entry {part:?}"))?;
+        anyhow::ensure!(
+            bps.is_finite() && bps >= 0.0,
+            "invalid bps in --bps-schedule entry {part:?}, expected a non-negative number"
+        );
         schedule.push((offset, bps));
     }
     schedule.sort_by_key(|(offset, _)| *offset);
