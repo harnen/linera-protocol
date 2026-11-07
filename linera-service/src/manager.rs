@@ -506,6 +506,10 @@ pub struct Manager {
     /// the process is stopped once that is done. Until then they are neither planned on nor
     /// treated as free slots.
     draining: Arc<Mutex<BTreeSet<ShardId>>>,
+    /// Drained workers whose migrations have finished, waiting for the manager to stop their
+    /// process (the process handle stays in `children`, so shutdown still stops it if the
+    /// drain has not finished by then).
+    drained: Arc<Mutex<Vec<ShardId>>>,
     /// Elastic worker processes started (and owned) by this manager.
     children: HashMap<ShardId, Child>,
     /// Consecutive rounds each elastic worker has spent below the low
@@ -547,6 +551,7 @@ impl Manager {
             previous_cpu: HashMap::new(),
             oversized_rounds: 0,
             draining: Arc::new(Mutex::new(BTreeSet::new())),
+            drained: Arc::new(Mutex::new(Vec::new())),
             children: HashMap::new(),
             quiet_rounds: HashMap::new(),
             cooldown: 0,
@@ -598,6 +603,7 @@ impl Manager {
     /// Executes one management round: collect load, plan, act.
     async fn round(&mut self) -> anyhow::Result<()> {
         self.reap_children();
+        self.stop_drained_workers().await;
         let mut loads = self.collect_loads().await;
         // Per-worker request rates and chain counts, the inputs to every scaling decision.
         info!(
@@ -958,10 +964,9 @@ impl Manager {
         }
         self.draining.lock().expect("draining lock").insert(shard);
         self.quiet_rounds.remove(&shard);
-        let child = self.children.remove(&shard);
         let network = self.network.clone();
         let in_flight = self.in_flight.clone();
-        let draining = self.draining.clone();
+        let drained = self.drained.clone();
         let permits = self.migration_permits.clone();
         tokio::spawn(async move {
             futures::future::join_all(moves.into_iter().map(|(chain_id, target)| {
@@ -977,16 +982,24 @@ impl Manager {
                 }
             }))
             .await;
-            if let Some(mut child) = child {
+            drained.lock().expect("drained lock").push(shard);
+        });
+        Ok(())
+    }
+
+    /// Stops the processes of workers whose background drain has finished.
+    async fn stop_drained_workers(&mut self) {
+        let finished = std::mem::take(&mut *self.drained.lock().expect("drained lock"));
+        for shard in finished {
+            if let Some(mut child) = self.children.remove(&shard) {
                 if let Err(error) = child.kill().await {
                     warn!(shard, %error, "failed to stop elastic worker process");
                 } else {
                     info!(shard, "elastic worker stopped");
                 }
             }
-            draining.lock().expect("draining lock").remove(&shard);
-        });
-        Ok(())
+            self.draining.lock().expect("draining lock").remove(&shard);
+        }
     }
 
     /// Migrates all chains off an elastic worker, then stops its process.
@@ -1058,8 +1071,11 @@ impl Manager {
         chain_id: ChainId,
     ) -> ShardId {
         let num_base = self.network.num_base_shards();
+        let draining = self.draining.lock().expect("draining lock").clone();
         let candidates = (0..num_base).chain(self.children.keys().copied()).filter(|candidate| {
-            *candidate != shard && !draining_this_round.contains(candidate)
+            *candidate != shard
+                && !draining_this_round.contains(candidate)
+                && !draining.contains(candidate)
         });
         candidates
             .min_by(|a, b| {
@@ -1094,6 +1110,7 @@ impl Manager {
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        self.stop_drained_workers().await;
         let shards: Vec<ShardId> = self.children.keys().copied().collect();
         if shards.is_empty() {
             return;
