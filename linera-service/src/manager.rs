@@ -51,6 +51,11 @@ use tracing::{error, info, warn};
 /// A worker whose load stays below `HIGH * SPARE_FRACTION` is considered to
 /// have spare capacity, so no new worker needs to be started.
 const SPARE_FRACTION: f64 = 0.5;
+/// In utilization mode, a worker above this utilization is saturated: its measured load no
+/// longer shows the demand behind it, so scale-up grows the pool by at least
+/// `SATURATED_GROWTH` instead of trusting the proportional estimate alone.
+const SATURATED_UTILIZATION: f64 = 0.9;
+const SATURATED_GROWTH: f64 = 0.5;
 /// When draining a worker, the busiest remaining worker must stay below
 /// `HIGH * ABSORB_FRACTION` after absorbing the drained load.
 const ABSORB_FRACTION: f64 = 0.8;
@@ -92,13 +97,27 @@ pub struct ManagerConfig {
     /// every occurrence of `{shard}` is replaced by the shard number. When
     /// absent, the manager only rebalances across already-running workers.
     pub spawn_command: Option<Vec<String>>,
+    /// Target CPU utilization per worker (0..1). When set, the manager tracks utilization
+    /// instead of request rates: each worker's chain rates are rescaled so that they sum to the
+    /// worker's measured utilization (in thousandths), the watermarks become
+    /// `1000 * target_utilization` (high) and a quarter of that (low), and scale-up is
+    /// proportional -- the number of workers needed for the total load, all started at once
+    /// (up to `max_spawns_per_round`) -- instead of one worker per round after a cooldown.
+    pub target_utilization: Option<f64>,
+    /// Maximum number of elastic workers started in one round (utilization mode only).
+    pub max_spawns_per_round: usize,
 }
 
 /// The load observed on one worker during the last round.
 #[derive(Clone, Debug, Default)]
 pub struct WorkerLoad {
-    /// Requests per second, per chain served by this worker.
+    /// Requests per second, per chain served by this worker (in utilization mode, rescaled to
+    /// thousandths of the worker's utilization).
     pub chain_rates: BTreeMap<ChainId, f64>,
+    /// The worker process's cumulative CPU time in microseconds, if it reported one.
+    pub cpu_micros: Option<u64>,
+    /// How many cores the worker may run on.
+    pub cores: u32,
 }
 
 impl WorkerLoad {
@@ -171,16 +190,39 @@ pub fn plan(
     // Workers receiving migrations this round must not be drained this round.
     let mut migration_targets = BTreeSet::new();
 
-    // Step 1: scale up if someone is overloaded and nobody has spare capacity.
-    let overloaded = rates.values().any(|rate| *rate > config.high_watermark);
-    let has_spare = rates
-        .values()
-        .any(|rate| *rate < config.high_watermark * SPARE_FRACTION);
-    if overloaded && !has_spare {
-        if let Some(shard) = inactive_elastic.first() {
+    // Step 1: scale up.
+    if let Some(target) = config.target_utilization {
+        // Proportional: as many workers as the total load needs at the target utilization
+        // (rates are in thousandths of a worker), or, if some worker is saturated and so hides
+        // the real demand, at least SATURATED_GROWTH more than now.
+        let active = rates.len();
+        let total = rates.values().sum::<f64>() / 1000.0;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
+        let mut desired = (total / target).ceil() as usize;
+        if rates.values().any(|rate| *rate > SATURATED_UTILIZATION * 1000.0) {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small, non-negative")]
+            let grown = (active as f64 * (1.0 + SATURATED_GROWTH)).ceil() as usize;
+            desired = desired.max(grown);
+        }
+        let to_spawn = desired
+            .saturating_sub(active)
+            .min(config.max_spawns_per_round);
+        for shard in inactive_elastic.iter().take(to_spawn) {
             actions.push(Action::SpawnWorker { shard: *shard });
-            // Plan migrations onto the new worker right away.
             rates.insert(*shard, 0.0);
+        }
+    } else {
+        // One worker at a time, when someone is overloaded and nobody has spare capacity.
+        let overloaded = rates.values().any(|rate| *rate > config.high_watermark);
+        let has_spare = rates
+            .values()
+            .any(|rate| *rate < config.high_watermark * SPARE_FRACTION);
+        if overloaded && !has_spare {
+            if let Some(shard) = inactive_elastic.first() {
+                actions.push(Action::SpawnWorker { shard: *shard });
+                // Plan migrations onto the new worker right away.
+                rates.insert(*shard, 0.0);
+            }
         }
     }
 
@@ -404,6 +446,8 @@ pub struct Manager {
     /// scaling decision for that long.
     in_flight: Arc<Mutex<HashMap<ChainId, (ShardId, ShardId)>>>,
     migration_permits: Arc<tokio::sync::Semaphore>,
+    /// Each worker's CPU time and the time it was read, from the previous round.
+    previous_cpu: HashMap<ShardId, (u64, std::time::Instant)>,
     /// Elastic worker processes started (and owned) by this manager.
     children: HashMap<ShardId, Child>,
     /// Consecutive rounds each elastic worker has spent below the low
@@ -439,6 +483,7 @@ impl Manager {
             config,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             migration_permits: Arc::new(tokio::sync::Semaphore::new(MIGRATION_CONCURRENCY)),
+            previous_cpu: HashMap::new(),
             children: HashMap::new(),
             quiet_rounds: HashMap::new(),
             cooldown: 0,
@@ -476,6 +521,17 @@ impl Manager {
         Ok(())
     }
 
+    /// The configuration the policy runs with: in utilization mode, the watermarks are in
+    /// thousandths of a worker's utilization, derived from the target.
+    fn effective_config(&self) -> ManagerConfig {
+        let mut config = self.config.clone();
+        if let Some(target) = config.target_utilization {
+            config.high_watermark = target * 1000.0;
+            config.low_watermark = config.high_watermark / 4.0;
+        }
+        config
+    }
+
     /// Executes one management round: collect load, plan, act.
     async fn round(&mut self) -> anyhow::Result<()> {
         self.reap_children();
@@ -491,6 +547,38 @@ impl Manager {
         if loads.is_empty() {
             warn!("no worker answered the load poll; skipping round");
             return Ok(());
+        }
+        // Utilization mode: rescale each worker's chain rates to thousandths of its measured
+        // utilization (CPU time used since the previous round / elapsed time / cores), so the
+        // watermarks and the rebalancing below work in utilization. A worker without a previous
+        // sample (just started) counts as idle for this round.
+        let config = self.effective_config();
+        if self.config.target_utilization.is_some() {
+            let now = std::time::Instant::now();
+            let mut utilization = Vec::new();
+            for (shard, load) in loads.iter_mut() {
+                let util = match (load.cpu_micros, self.previous_cpu.get(shard)) {
+                    (Some(cpu), Some(&(previous, at))) if cpu >= previous => {
+                        let elapsed = now.saturating_duration_since(at).as_secs_f64();
+                        #[expect(clippy::cast_precision_loss, reason = "CPU micros are far below 2^52")]
+                        let used = (cpu - previous) as f64 / 1e6;
+                        (elapsed > 0.0).then(|| (used / elapsed / f64::from(load.cores)).min(1.0))
+                    }
+                    _ => None,
+                };
+                if let Some(cpu) = load.cpu_micros {
+                    self.previous_cpu.insert(*shard, (cpu, now));
+                }
+                let total = load.total();
+                let scale = match util {
+                    Some(util) if total > 0.0 => util * 1000.0 / total,
+                    _ => 0.0,
+                };
+                load.chain_rates.values_mut().for_each(|rate| *rate *= scale);
+                utilization.push((*shard, util.map(|u| (u * 100.0).round())));
+            }
+            self.previous_cpu.retain(|shard, _| loads.contains_key(shard));
+            info!(?utilization, "worker utilization (%)");
         }
         // Plan on the load as it will be once running migrations land: a worker being filled
         // must not count as spare capacity (that would block scale-up while a migration off a
@@ -509,7 +597,7 @@ impl Manager {
         let num_base = self.network.num_base_shards();
         for (shard, load) in &loads {
             if *shard >= num_base {
-                if load.total() <= self.config.low_watermark {
+                if load.total() <= config.low_watermark {
                     *self.quiet_rounds.entry(*shard).or_insert(0) += 1;
                 } else {
                     self.quiet_rounds.insert(*shard, 0);
@@ -517,10 +605,19 @@ impl Manager {
             }
         }
 
-        // During a cooldown only rebalancing is allowed, no scale actions.
+        // During a cooldown only rebalancing is allowed, no scale actions -- except scale-up in
+        // utilization mode, which is proportional and must not wait out a load spike.
         let (inactive_elastic, killable) = if self.cooldown > 0 {
             self.cooldown -= 1;
-            (Vec::new(), BTreeSet::new())
+            let inactive_elastic: Vec<ShardId> =
+                if self.config.target_utilization.is_some() && self.config.spawn_command.is_some() {
+                    (num_base..self.network.shards.len())
+                        .filter(|shard| !loads.contains_key(shard))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            (inactive_elastic, BTreeSet::new())
         } else {
             let inactive_elastic: Vec<ShardId> = if self.config.spawn_command.is_some() {
                 (num_base..self.network.shards.len())
@@ -543,7 +640,7 @@ impl Manager {
             &inactive_elastic,
             &killable,
             &self.quiet_rounds,
-            &self.config,
+            &config,
         );
         // Workers this round is about to drain are never valid targets for another action in
         // the same round -- in particular for the chains *other* drains in this round send
@@ -652,7 +749,14 @@ impl Manager {
                         )]
                         chain_rates.insert(chain_id, load.requests as f64 / interval_secs);
                     }
-                    loads.insert(shard, WorkerLoad { chain_rates });
+                    loads.insert(
+                        shard,
+                        WorkerLoad {
+                            chain_rates,
+                            cpu_micros: (report.cpu_micros > 0).then_some(report.cpu_micros),
+                            cores: report.cores.max(1),
+                        },
+                    );
                 }
                 Ok(Err(_)) | Err(_) => {
                     // Not running (an inactive elastic slot) or unreachable.
@@ -888,12 +992,15 @@ mod tests {
             scale_down_rounds: 3,
             cooldown_rounds: 2,
             spawn_command: Some(vec!["true".to_string()]),
+            target_utilization: None,
+            max_spawns_per_round: 1,
         }
     }
 
     fn load(rates: &[(ChainId, f64)]) -> WorkerLoad {
         WorkerLoad {
             chain_rates: rates.iter().copied().collect(),
+            ..WorkerLoad::default()
         }
     }
 
@@ -949,6 +1056,70 @@ mod tests {
         assert!(actions
             .iter()
             .any(|action| matches!(action, Action::Migrate { to: 2, .. })));
+    }
+
+    /// Utilization mode: rates are thousandths of a worker, watermarks follow the target.
+    fn utilization_config(target: f64, max_spawns: usize) -> ManagerConfig {
+        ManagerConfig {
+            high_watermark: target * 1000.0,
+            low_watermark: target * 250.0,
+            target_utilization: Some(target),
+            max_spawns_per_round: max_spawns,
+            ..config()
+        }
+    }
+
+    #[test]
+    fn test_utilization_spawns_proportionally() {
+        // 1.7 workers' worth of load at a 0.5 target needs 4 workers: two more, at once.
+        let loads = BTreeMap::from([
+            (0, load(&[(chain(0), 500.0), (chain(1), 400.0)])),
+            (1, load(&[(chain(2), 400.0), (chain(3), 400.0)])),
+        ]);
+        let actions = plan(
+            &loads,
+            &[2, 3, 4, 5],
+            &BTreeSet::new(),
+            &HashMap::new(),
+            &utilization_config(0.5, 8),
+        );
+        let spawned: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SpawnWorker { shard } => Some(*shard),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spawned, vec![2, 3]);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::Migrate { to: 2 | 3, .. })));
+    }
+
+    #[test]
+    fn test_utilization_saturated_grows_by_half_capped() {
+        // Saturated workers hide the demand: grow by at least half, capped per round.
+        let loads = BTreeMap::from([
+            (0, load(&[(chain(0), 990.0)])),
+            (1, load(&[(chain(1), 980.0)])),
+            (2, load(&[(chain(2), 970.0)])),
+            (3, load(&[(chain(3), 960.0)])),
+        ]);
+        let spawns = |max_spawns| {
+            plan(
+                &loads,
+                &[4, 5, 6, 7, 8, 9, 10, 11],
+                &BTreeSet::new(),
+                &HashMap::new(),
+                &utilization_config(0.95, max_spawns),
+            )
+            .iter()
+            .filter(|action| matches!(action, Action::SpawnWorker { .. }))
+            .count()
+        };
+        // 3.9 workers' worth at 0.95 needs 5, but saturation asks for at least 6.
+        assert_eq!(spawns(8), 2);
+        assert_eq!(spawns(1), 1);
     }
 
     #[test]

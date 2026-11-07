@@ -603,6 +603,17 @@ enum ServerCommand {
         #[arg(long, default_value_t = 3)]
         cooldown_rounds: usize,
 
+        /// Target CPU utilization per worker (0..1). Switches the policy from request-rate
+        /// watermarks to utilization tracking with proportional scale-up; the watermark
+        /// options are then ignored.
+        #[arg(long)]
+        target_utilization: Option<f64>,
+
+        /// Maximum number of elastic workers started in one round (with
+        /// `--target-utilization`).
+        #[arg(long, default_value_t = 8)]
+        max_spawns_per_round: usize,
+
         /// Command used to start the worker for an elastic shard slot; every
         /// occurrence of `{shard}` is replaced by the shard number, e.g.
         /// `"linera-server run --server server.json --storage ... --shard {shard}"`.
@@ -853,6 +864,8 @@ async fn run(options: ServerOptions) {
             max_drains_per_round,
             scale_down_rounds,
             cooldown_rounds,
+            target_utilization,
+            max_spawns_per_round,
             spawn_command,
         } => {
             let server_config: ValidatorServerConfig =
@@ -867,6 +880,8 @@ async fn run(options: ServerOptions) {
                 cooldown_rounds,
                 spawn_command: spawn_command
                     .map(|command| command.split_whitespace().map(String::from).collect()),
+                target_utilization,
+                max_spawns_per_round,
             };
             let manager =
                 linera_service::manager::Manager::new(server_config.internal_network, config)

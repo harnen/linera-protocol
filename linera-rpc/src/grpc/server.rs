@@ -1549,6 +1549,8 @@ where
         Ok(Response::new(api::LoadReport {
             shard_id: self.shard_id as u64,
             loads,
+            cpu_micros: process_cpu_micros().unwrap_or(0),
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
         }))
     }
 
@@ -1638,4 +1640,16 @@ impl GrpcProxyable for CrossChainRequest {
             }
         }
     }
+}
+
+/// CPU time (user + system) this process has used, in microseconds, from `/proc/self/stat`
+/// (Linux only; `None` elsewhere). Its fields 14 and 15 are in clock ticks of `USER_HZ`, which
+/// the kernel fixes at 100 for this interface.
+fn process_cpu_micros() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name (field 2) is parenthesized and may contain spaces: split after it.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some((utime + stime) * 10_000)
 }

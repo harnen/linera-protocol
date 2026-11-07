@@ -217,6 +217,11 @@ message ChainLoad {
 message LoadReport {
     uint64 shard_id = 1;
     repeated ChainLoad loads = 2;
+    // CPU time (user + system) the worker process has used since it started, in microseconds;
+    // 0 if unknown. The manager turns the difference between two reports into utilization.
+    uint64 cpu_micros = 3;
+    // How many cores the worker process may run on (its CPU affinity).
+    uint32 cores = 4;
 }
 
 // A request for client to subscribe to notifications for a given `ChainId`
