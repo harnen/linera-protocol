@@ -467,6 +467,14 @@ impl Manager {
     async fn round(&mut self) -> anyhow::Result<()> {
         self.reap_children();
         let loads = self.collect_loads().await;
+        // Per-worker request rates and chain counts, the inputs to every scaling decision.
+        info!(
+            loads = ?loads
+                .iter()
+                .map(|(shard, load)| (*shard, load.total().round(), load.chain_rates.len()))
+                .collect::<Vec<_>>(),
+            "worker loads"
+        );
         if loads.is_empty() {
             warn!("no worker answered the load poll; skipping round");
             return Ok(());
