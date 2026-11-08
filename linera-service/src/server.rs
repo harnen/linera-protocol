@@ -67,6 +67,7 @@ struct ServerContext {
     chain_worker_ttl: Duration,
     block_cache_size: usize,
     execution_state_cache_size: usize,
+    consensus_only: bool,
     chain_info_max_received_log_entries: usize,
     cross_chain_message_chunk_limit: usize,
     cross_chain_batch_size_limit: usize,
@@ -104,6 +105,7 @@ impl ServerContext {
             cross_chain_batch_size_limit: self.cross_chain_batch_size_limit,
             block_cache_size: self.block_cache_size,
             execution_state_cache_size: self.execution_state_cache_size,
+            consensus_only: self.consensus_only,
             allow_revert_confirm: self.allow_revert_confirm,
             reset_on_corrupted_chain_state: self
                 .reset_on_corrupted_chain_state_mins
@@ -325,6 +327,11 @@ struct ServerOptions {
         default_value = "10000"
     )]
     execution_state_cache_size: usize,
+
+    /// Benchmark-only: vote on and confirm blocks of native transfers without executing them
+    /// (no balances read or written), to compare with consensus protocols that do not execute.
+    #[arg(long, env = "LINERA_CONSENSUS_ONLY")]
+    consensus_only: bool,
 
     /// Enable jemalloc memory profiling endpoints on the metrics server.
     #[cfg(feature = "jemalloc")]
@@ -753,6 +760,7 @@ async fn run(options: ServerOptions) {
                 chain_worker_ttl,
                 block_cache_size: options.block_cache_size,
                 execution_state_cache_size: options.execution_state_cache_size,
+                consensus_only: options.consensus_only,
                 chain_info_max_received_log_entries,
                 cross_chain_message_chunk_limit,
                 cross_chain_batch_size_limit,

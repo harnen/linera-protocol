@@ -56,6 +56,12 @@ pub struct ChainWorkerConfig {
     /// mechanisms. If `None`, every chain is eligible (subject to the
     /// respective feature flag). If `Some`, only chains in the set are.
     pub recovery_whitelist: Option<HashSet<ChainId>>,
+    /// Benchmark-only consensus-only mode, for comparison with consensus protocols that do not
+    /// execute transactions: blocks made only of native transfers and receiving no messages
+    /// are voted on and confirmed without being executed, so no balances are read or written
+    /// and the vote covers a fixed empty outcome. Everything consensus needs (signatures,
+    /// chaining, rounds, certificates, the chain tip) is still checked and stored.
+    pub consensus_only: bool,
 }
 
 impl ChainWorkerConfig {
@@ -98,6 +104,7 @@ impl Default for ChainWorkerConfig {
             allow_revert_confirm: false,
             reset_on_corrupted_chain_state: None,
             recovery_whitelist: None,
+            consensus_only: false,
         }
     }
 }

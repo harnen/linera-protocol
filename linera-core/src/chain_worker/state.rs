@@ -25,8 +25,9 @@ use linera_base::{
 use linera_cache::{Arc as CacheArc, UniqueValueCache, ValueCache};
 use linera_chain::{
     data_types::{
-        BlockProposal, BundleExecutionPolicy, IncomingBundle, MessageAction, MessageBundle,
-        OriginalProposal, ProposalContent, ProposedBlock,
+        BlockExecutionOutcome, BlockProposal, BundleExecutionPolicy, IncomingBundle,
+        MessageAction, MessageBundle, OperationResult, OriginalProposal, ProposalContent,
+        ProposedBlock, Transaction,
     },
     manager::{self, ManagerSafetySnapshot},
     types::{
@@ -38,8 +39,8 @@ use linera_chain::{
 };
 use linera_execution::{
     system::{EpochEventData, EventSubscriptions, EPOCH_STREAM_NAME},
-    ExecutionRuntimeContext as _, ExecutionStateView, Query, QueryContext, QueryOutcome,
-    ResourceTracker, ServiceRuntimeEndpoint,
+    ExecutionRuntimeContext as _, ExecutionStateView, Operation, Query, QueryContext,
+    QueryOutcome, ResourceTracker, ServiceRuntimeEndpoint, SystemOperation,
 };
 use linera_storage::{Clock as _, Storage};
 use linera_views::{
@@ -1302,7 +1303,12 @@ where
                 block.body.incoming_bundles(),
             )
             .await?;
-        let confirmed_block = if let Some(mut execution_state) = self
+        let confirmed_block = if self.config.consensus_only
+            && is_consensus_only_block(&block.body.transactions)
+        {
+            // Consensus-only mode: the certificate is all we apply; nothing is executed.
+            certificate.into_value()
+        } else if let Some(mut execution_state) = self
             .execution_state_cache
             .as_ref()
             .and_then(|cache| cache.remove(&block_hash))
@@ -2537,6 +2543,8 @@ where
             .await?;
         let block = if let Some(outcome) = outcome {
             outcome.clone().with(proposal.content.block.clone())
+        } else if self.config.consensus_only && is_consensus_only_block(&block.transactions) {
+            consensus_only_outcome(block).with(block.clone())
         } else {
             let (executed_block, _resource_tracker, _) = Box::pin(self.execute_block(
                 block.clone(),
@@ -2878,4 +2886,33 @@ fn check_block_epoch(
         }
     );
     Ok(())
+}
+
+/// Whether consensus-only mode may skip executing a block with these transactions: only native
+/// transfers, and no incoming messages (whose effects later blocks would depend on).
+fn is_consensus_only_block(transactions: &[Transaction]) -> bool {
+    !transactions.is_empty()
+        && transactions.iter().all(|transaction| {
+        matches!(
+            transaction,
+            Transaction::ExecuteOperation(Operation::System(operation))
+                if matches!(**operation, SystemOperation::Transfer { .. })
+        )
+    })
+}
+
+/// The fixed outcome every validator votes on in consensus-only mode: no messages, events,
+/// blobs or oracle responses, empty operation results and an all-zero state hash.
+fn consensus_only_outcome(block: &ProposedBlock) -> BlockExecutionOutcome {
+    let transactions = block.transactions.len();
+    BlockExecutionOutcome {
+        messages: vec![Vec::new(); transactions],
+        previous_message_blocks: Default::default(),
+        previous_event_blocks: Default::default(),
+        state_hash: CryptoHash::from([0u8; 32]),
+        oracle_responses: vec![Vec::new(); transactions],
+        events: vec![Vec::new(); transactions],
+        blobs: vec![Vec::new(); transactions],
+        operation_results: vec![OperationResult(Vec::new()); block.operations().count()],
+    }
 }
