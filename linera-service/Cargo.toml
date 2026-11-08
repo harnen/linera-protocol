@@ -236,6 +236,10 @@ path = "src/benchmark.rs"
 name = "linera-lite-benchmark"
 path = "src/lite_benchmark.rs"
 
+[[bin]]
+name = "linera-mock-validator"
+path = "src/mock_validator.rs"
+
 [[bench]]
 name = "transfers"
 harness = false
