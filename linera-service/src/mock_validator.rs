@@ -15,12 +15,24 @@
 //! certificate without verifying. So the per-block work here is one block hash plus one
 //! signature per validator for the certificate acknowledgements, and the client is what gets
 //! measured. Every other RPC is unimplemented.
+//!
+//! With `--lagging K`, the first `K` validators keep their own height per chain and miss a
+//! fraction `--lag-miss-rate` of the certificates for blocks they voted on: the certificate is
+//! never answered (as if lost or delayed past the client's quorum), so the validator stays one
+//! block behind. It then rejects the chain's next proposal with `UnexpectedBlockHeight`, and the
+//! client has to send it the missed certificate again before it votes, which is the extra work
+//! a client does for lagging validators. Missed and re-sent certificates are counted and
+//! reported every `--report-interval` seconds.
 
 use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -40,15 +52,19 @@ use linera_chain::{
     types::{Block, CertificateKind, CertificateValue as _, ConfirmedBlock},
 };
 use linera_client::config::ValidatorServerConfig;
-use linera_core::data_types::{ChainInfo, ChainInfoQuery, ChainInfoResponse};
+use linera_core::{
+    data_types::{ChainInfo, ChainInfoQuery, ChainInfoResponse},
+    node::NodeError,
+};
 use linera_rpc::{
     grpc::{
         api::{
             self,
             validator_node_server::{ValidatorNode, ValidatorNodeServer},
             BlobContent, BlobId, BlobIds, Certificate, CertificatesBatchRequest,
-            CertificatesBatchResponse, ChainInfoResult, HandlePendingBlobRequest, NetworkDescription,
-            Notification, PendingBlobRequest, PendingBlobResult, SubscriptionRequest, VersionInfo,
+            CertificatesBatchResponse, ChainInfoResult, HandlePendingBlobRequest,
+            NetworkDescription, Notification, PendingBlobRequest, PendingBlobResult,
+            SubscriptionRequest, VersionInfo,
         },
         GRPC_MAX_MESSAGE_SIZE,
     },
@@ -70,6 +86,19 @@ struct Args {
     /// The number of Tokio worker threads.
     #[arg(long)]
     tokio_threads: Option<usize>,
+    /// How many validators (the first ones in `--server-configs`) lag behind.
+    #[arg(long, default_value_t = 0)]
+    lagging: usize,
+    /// The fraction of certificates, for blocks it voted on, that a lagging validator misses.
+    #[arg(long, default_value_t = 0.0)]
+    lag_miss_rate: f64,
+    /// How long a lagging validator holds a missed certificate before failing it, in seconds
+    /// (the client stops waiting long before, once it has a quorum).
+    #[arg(long, default_value_t = 60)]
+    lag_hold_seconds: u64,
+    /// How often to print the lagging validators' counters, in seconds (0: never).
+    #[arg(long, default_value_t = 10)]
+    report_interval: u64,
 }
 
 /// What every validator knows about one chain.
@@ -118,6 +147,58 @@ struct MockValidator {
     secret: Arc<ValidatorSecretKey>,
     vote_signature: ValidatorSignature,
     chains: Arc<Chains>,
+    /// Set for a lagging validator.
+    lag: Option<Arc<Lag>>,
+}
+
+/// A lagging validator's own view of every chain, and its counters.
+struct Lag {
+    /// This validator's index in the committee, mixed into which certificates it misses.
+    index: u64,
+    /// Missed certificates per 2^32, compared against a hash of the certificate.
+    miss_threshold: u64,
+    hold: Duration,
+    /// The height of the next block this validator expects on each chain.
+    heights: Vec<Mutex<HashMap<ChainId, BlockHeight>>>,
+    /// Certificates missed on purpose.
+    missed: AtomicU64,
+    /// Proposals rejected because this validator was behind.
+    behind: AtomicU64,
+    /// Certificates for earlier blocks that the client sent again.
+    resent: AtomicU64,
+}
+
+impl Lag {
+    fn new(index: u64, miss_rate: f64, hold: Duration) -> Self {
+        Self {
+            index,
+            miss_threshold: (miss_rate.clamp(0.0, 1.0) * (1u64 << 32) as f64) as u64,
+            hold,
+            heights: (0..256).map(|_| Mutex::new(HashMap::new())).collect(),
+            missed: AtomicU64::new(0),
+            behind: AtomicU64::new(0),
+            resent: AtomicU64::new(0),
+        }
+    }
+
+    fn with<T>(&self, chain_id: ChainId, f: impl FnOnce(&mut BlockHeight) -> T) -> T {
+        let index = chain_id.0.as_bytes()[0] as usize % self.heights.len();
+        let mut shard = self.heights[index].lock().unwrap();
+        f(shard.entry(chain_id).or_default())
+    }
+
+    /// Whether to miss the certificate for `value_hash`: a fixed pseudo-random choice per
+    /// (validator, block), so runs are reproducible and validators miss different blocks.
+    fn misses(&self, value_hash: CryptoHash) -> bool {
+        let bytes = value_hash.as_bytes();
+        let mut x = u64::from_le_bytes(bytes[..8].try_into().unwrap())
+            ^ self.index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // splitmix64 finalizer
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        (x >> 32) < self.miss_threshold
+    }
 }
 
 /// The empty outcome every proposal is voted on with (as in the server's consensus-only mode).
@@ -183,18 +264,69 @@ impl MockValidator {
         });
         ChainInfoResponse::new(info, Some(&self.secret))
     }
-}
 
-#[async_trait]
-impl ValidatorNode for MockValidator {
-    type SubscribeStream = stream::Empty<Result<Notification, Status>>;
-    type DownloadBlobsStream = stream::Empty<Result<BlobContent, Status>>;
+    /// The block height and value hash this validator last voted on for `chain_id`, if any.
+    fn voted(&self, chain_id: ChainId) -> Option<(BlockHeight, CryptoHash)> {
+        self.chains.with(chain_id, |state| {
+            state
+                .voted
+                .as_ref()
+                .map(|voted| (voted.height, voted.value_hash))
+        })
+    }
 
-    async fn handle_block_proposal(
+    /// A lagging validator's handling of the certificate for block `height` with `value_hash`
+    /// (`height` is `None` for a lite certificate, which doesn't carry it). Returns the reply,
+    /// after holding it for a while if the certificate is missed.
+    async fn lagging_commit(
         &self,
-        request: Request<api::BlockProposal>,
+        lag: &Lag,
+        chain_id: ChainId,
+        value_hash: CryptoHash,
+        height: Option<BlockHeight>,
     ) -> Result<Response<ChainInfoResult>, Status> {
-        let request = request.into_inner();
+        let voted = self.voted(chain_id);
+        // The block this validator just voted on: the only certificate it may miss. A
+        // certificate for an earlier block is the client catching it up.
+        let current = voted.filter(|(_, hash)| *hash == value_hash);
+        let Some(height) = height.or(current.map(|(height, _)| height)) else {
+            // A lite certificate for a value this validator doesn't hold: the client then
+            // sends the full certificate.
+            return encode_error(NodeError::MissingCertificateValue);
+        };
+        let own = lag.with(chain_id, |own| *own);
+        if height < own {
+            return result(
+                self.commit(chain_id, value_hash)
+                    .with_height(own, &self.secret),
+            );
+        }
+        if height > own {
+            return encode_error(NodeError::UnexpectedBlockHeight {
+                expected_block_height: own,
+                found_block_height: height,
+            });
+        }
+        if current.is_some() && lag.misses(value_hash) {
+            lag.missed.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(lag.hold).await;
+            return Err(Status::unavailable(
+                "lagging validator missed the certificate",
+            ));
+        }
+        if current.is_none() {
+            lag.resent.fetch_add(1, Ordering::Relaxed);
+        }
+        let next = height.try_add_one().unwrap_or(height);
+        lag.with(chain_id, |own| *own = (*own).max(next));
+        result(
+            self.commit(chain_id, value_hash)
+                .with_height(next, &self.secret),
+        )
+    }
+
+    /// Votes for a proposal (every validator votes for every proposal).
+    fn vote(&self, request: api::BlockProposal) -> Result<Response<ChainInfoResult>, Status> {
         let chain_id = request
             .chain_id
             .clone()
@@ -230,7 +362,9 @@ impl ValidatorNode for MockValidator {
             justification_commitment: None,
             signature: self.vote_signature,
         };
-        let tip = self.chains.with(chain_id, |state| chain_info(chain_id, state));
+        let tip = self
+            .chains
+            .with(chain_id, |state| chain_info(chain_id, state));
         let mut vote_info = tip.clone();
         vote_info.manager = Box::new(ChainManagerInfo {
             pending: Some(vote),
@@ -254,6 +388,60 @@ impl ValidatorNode for MockValidator {
         });
         Ok(Response::new(vote))
     }
+}
+
+trait WithHeight {
+    fn with_height(self, height: BlockHeight, secret: &ValidatorSecretKey) -> Self;
+}
+
+impl WithHeight for ChainInfoResponse {
+    /// Re-signs the acknowledgement with this validator's own next block height.
+    fn with_height(self, height: BlockHeight, secret: &ValidatorSecretKey) -> Self {
+        let mut info = *self.info;
+        info.next_block_height = height;
+        ChainInfoResponse::new(info, Some(secret))
+    }
+}
+
+fn encode_error(error: NodeError) -> Result<Response<ChainInfoResult>, Status> {
+    let result =
+        ChainInfoResult::try_from(error).map_err(|error| Status::internal(error.to_string()))?;
+    Ok(Response::new(result))
+}
+
+#[async_trait]
+impl ValidatorNode for MockValidator {
+    type SubscribeStream = stream::Empty<Result<Notification, Status>>;
+    type DownloadBlobsStream = stream::Empty<Result<BlobContent, Status>>;
+
+    async fn handle_block_proposal(
+        &self,
+        request: Request<api::BlockProposal>,
+    ) -> Result<Response<ChainInfoResult>, Status> {
+        let request = request.into_inner();
+        let Some(lag) = &self.lag else {
+            return self.vote(request);
+        };
+        let chain_id = request
+            .chain_id
+            .clone()
+            .ok_or_else(|| invalid("missing chain ID"))
+            .and_then(|id| ChainId::try_from(id).map_err(invalid))?;
+        let vote = self.vote(request)?;
+        let height = self
+            .voted(chain_id)
+            .map(|(height, _)| height)
+            .unwrap_or_default();
+        let own = lag.with(chain_id, |own| *own);
+        if own < height {
+            lag.behind.fetch_add(1, Ordering::Relaxed);
+            return encode_error(NodeError::UnexpectedBlockHeight {
+                expected_block_height: own,
+                found_block_height: height,
+            });
+        }
+        Ok(vote)
+    }
 
     async fn handle_lite_certificate(
         &self,
@@ -261,7 +449,13 @@ impl ValidatorNode for MockValidator {
     ) -> Result<Response<ChainInfoResult>, Status> {
         let request = HandleLiteCertRequest::try_from(request.into_inner()).map_err(invalid)?;
         let value = request.certificate.value;
-        result(self.commit(value.chain_id, value.value_hash))
+        match &self.lag {
+            Some(lag) => {
+                self.lagging_commit(lag, value.chain_id, value.value_hash, None)
+                    .await
+            }
+            None => result(self.commit(value.chain_id, value.value_hash)),
+        }
     }
 
     async fn handle_confirmed_certificate(
@@ -271,7 +465,15 @@ impl ValidatorNode for MockValidator {
         let request =
             HandleConfirmedCertificateRequest::try_from(request.into_inner()).map_err(invalid)?;
         let certificate = request.certificate;
-        result(self.commit(certificate.inner().chain_id(), certificate.hash()))
+        let chain_id = certificate.inner().chain_id();
+        match &self.lag {
+            Some(lag) => {
+                let height = certificate.block().header.height;
+                self.lagging_commit(lag, chain_id, certificate.hash(), Some(height))
+                    .await
+            }
+            None => result(self.commit(chain_id, certificate.hash())),
+        }
     }
 
     async fn handle_validated_certificate(
@@ -332,7 +534,10 @@ impl ValidatorNode for MockValidator {
         Err(Status::unimplemented("get_shard_info"))
     }
 
-    async fn upload_blob(&self, _request: Request<BlobContent>) -> Result<Response<BlobId>, Status> {
+    async fn upload_blob(
+        &self,
+        _request: Request<BlobContent>,
+    ) -> Result<Response<BlobId>, Status> {
         Err(Status::unimplemented("upload_blob"))
     }
 
@@ -389,7 +594,9 @@ impl ValidatorNode for MockValidator {
         &self,
         _request: Request<api::DownloadCertificatesByHeightsRequest>,
     ) -> Result<Response<api::RawCertificatesBatch>, Status> {
-        Err(Status::unimplemented("download_raw_certificates_by_heights"))
+        Err(Status::unimplemented(
+            "download_raw_certificates_by_heights",
+        ))
     }
 
     async fn blob_last_used_by(
@@ -434,28 +641,67 @@ async fn run(args: Args) -> Result<()> {
     let chains = Arc::new(Chains::new());
     let mut servers = Vec::new();
     let mut vote_signature = None;
-    for path in &args.server_configs {
+    let mut lags = Vec::new();
+    for (index, path) in args.server_configs.iter().enumerate() {
         let config: ValidatorServerConfig = serde_json::from_reader(
-            std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?,
+            std::fs::File::open(path)
+                .with_context(|| format!("failed to open {}", path.display()))?,
         )
         .with_context(|| format!("failed to parse {}", path.display()))?;
         let secret = Arc::new(config.validator_secret);
         // Any well-formed signature will do: the lite client does not verify votes.
         let vote_signature = *vote_signature.get_or_insert_with(|| {
-            ValidatorSignature::new(&chain_info(ChainId(CryptoHash::from([0u8; 32])), &ChainState::default()), &secret)
+            ValidatorSignature::new(
+                &chain_info(ChainId(CryptoHash::from([0u8; 32])), &ChainState::default()),
+                &secret,
+            )
         });
-        let address: SocketAddr = format!("{}:{}", args.listen, config.validator.network.port).parse()?;
+        let address: SocketAddr =
+            format!("{}:{}", args.listen, config.validator.network.port).parse()?;
+        let lag = (index < args.lagging).then(|| {
+            Arc::new(Lag::new(
+                index as u64,
+                args.lag_miss_rate,
+                Duration::from_secs(args.lag_hold_seconds),
+            ))
+        });
+        lags.extend(lag.clone());
         let service = ValidatorNodeServer::new(MockValidator {
             secret,
             vote_signature,
             chains: chains.clone(),
+            lag,
         })
         .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
         .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE);
         tracing::info!(%address, "serving a mock validator");
         servers.push(Server::builder().add_service(service).serve(address));
     }
-    eprintln!("serving {} mock validators", servers.len());
+    eprintln!(
+        "serving {} mock validators, {} lagging (miss rate {})",
+        servers.len(),
+        lags.len(),
+        args.lag_miss_rate
+    );
+    if !lags.is_empty() && args.report_interval > 0 {
+        let interval = Duration::from_secs(args.report_interval);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let total = |counter: fn(&Lag) -> &AtomicU64| -> u64 {
+                    lags.iter()
+                        .map(|lag| counter(lag).load(Ordering::Relaxed))
+                        .sum()
+                };
+                eprintln!(
+                    "lagging validators (cumulative): missed {} certificates, rejected {} proposals as behind, received {} re-sent certificates",
+                    total(|lag| &lag.missed),
+                    total(|lag| &lag.behind),
+                    total(|lag| &lag.resent),
+                );
+            }
+        });
+    }
     try_join_all(servers).await?;
     Ok(())
 }
