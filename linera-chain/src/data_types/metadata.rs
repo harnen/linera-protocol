@@ -323,6 +323,12 @@ impl From<&SystemOperation> for SystemOperationMetadata {
                 owner,
                 recipient,
                 amount,
+            }
+            | SystemOperation::PaddedTransfer {
+                owner,
+                recipient,
+                amount,
+                ..
             } => SystemOperationMetadata {
                 transfer: Some(TransferOperationMetadata {
                     owner: *owner,

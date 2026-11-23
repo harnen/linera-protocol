@@ -319,6 +319,17 @@ pub enum SystemOperation {
     /// future nodes to bootstrap from the snapshot instead of replaying the chain's
     /// history. Subject to a strict set of preconditions on the chain's state.
     Checkpoint,
+    /// Benchmark-only: a `Transfer` carrying `padding` bytes that execution ignores, so that a
+    /// benchmark can give every transaction a fixed serialized size (e.g. the 512 bytes of the
+    /// Mysticeti evaluation). Validators still sign, hash, send and store the padding.
+    PaddedTransfer {
+        owner: AccountOwner,
+        recipient: Account,
+        amount: Amount,
+        #[serde(with = "serde_bytes")]
+        #[debug(skip)]
+        padding: Vec<u8>,
+    },
 }
 
 /// Operations that are only allowed on the admin chain.
@@ -472,6 +483,12 @@ where
                 owner,
                 amount,
                 recipient,
+            }
+            | PaddedTransfer {
+                owner,
+                amount,
+                recipient,
+                ..
             } => {
                 let maybe_message = self
                     .transfer(context.authenticated_owner, None, owner, recipient, amount)

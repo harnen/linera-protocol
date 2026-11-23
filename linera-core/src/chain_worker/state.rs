@@ -2896,7 +2896,10 @@ fn is_consensus_only_block(transactions: &[Transaction]) -> bool {
         matches!(
             transaction,
             Transaction::ExecuteOperation(Operation::System(operation))
-                if matches!(**operation, SystemOperation::Transfer { .. })
+                if matches!(
+                    **operation,
+                    SystemOperation::Transfer { .. } | SystemOperation::PaddedTransfer { .. }
+                )
         )
     })
 }

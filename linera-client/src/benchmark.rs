@@ -24,7 +24,7 @@ use linera_execution::{system::SystemOperation, Operation};
 use linera_sdk::abis::fungible::FungibleOperation;
 use num_format::{Locale, ToFormattedString};
 use prometheus_parse::{HistogramCount, Scrape, Value};
-use rand::{rngs::SmallRng, seq::SliceRandom, thread_rng, SeedableRng};
+use rand::{rngs::SmallRng, seq::SliceRandom, thread_rng, RngCore as _, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{mpsc, Barrier, Notify},
@@ -61,9 +61,38 @@ pub struct NativeFungibleTransferGenerator {
     single_destination_per_block: bool,
     avoid_self: bool,
     max_destinations_per_block: Option<usize>,
+    /// If set, transfers are `PaddedTransfer`s carrying these (random, incompressible) bytes.
+    padding: Option<Vec<u8>>,
 }
 
 impl NativeFungibleTransferGenerator {
+    /// Pads every transfer so that its serialized operation is exactly `tx_size` bytes
+    /// (benchmark-only; execution ignores the padding). `tx_size` must exceed the size of an
+    /// unpadded transfer plus its length prefix.
+    pub fn with_tx_size(mut self, tx_size: usize) -> Result<Self, BenchmarkError> {
+        let op = |len: usize| {
+            Operation::system(SystemOperation::PaddedTransfer {
+                owner: AccountOwner::CHAIN,
+                recipient: Account::chain(self.source_chain_id),
+                amount: Amount::from_attos(1),
+                padding: vec![0; len],
+            })
+        };
+        let size = |len: usize| bcs::serialized_size(&op(len)).expect("serializable operation");
+        // The length prefix is a ULEB128, so a size can be unreachable by one byte; search down.
+        let mut len = tx_size.saturating_sub(size(0));
+        while len > 0 && size(len) > tx_size {
+            len -= 1;
+        }
+        if size(len) != tx_size {
+            return Err(BenchmarkError::InvalidTxSize(tx_size, size(len)));
+        }
+        let mut padding = vec![0u8; len];
+        self.rng.fill_bytes(&mut padding);
+        self.padding = Some(padding);
+        Ok(self)
+    }
+
     /// Creates a generator that sends native token transfers from the source chain.
     ///
     /// If `avoid_self` is true, `self.source_chain_id` is skipped whenever the destination
@@ -107,6 +136,7 @@ impl NativeFungibleTransferGenerator {
             single_destination_per_block,
             avoid_self,
             max_destinations_per_block,
+            padding: None,
         })
     }
 
@@ -159,12 +189,19 @@ impl NativeFungibleTransferGenerator {
 impl OperationGenerator for NativeFungibleTransferGenerator {
     fn generate_operations(&mut self, _owner: AccountOwner, count: usize) -> Vec<Operation> {
         let amount = Amount::from_attos(1);
-        let transfer_op = |recipient: ChainId| {
-            Operation::system(SystemOperation::Transfer {
+        let padding = self.padding.clone();
+        let transfer_op = |recipient: ChainId| match &padding {
+            None => Operation::system(SystemOperation::Transfer {
                 owner: AccountOwner::CHAIN,
                 recipient: Account::chain(recipient),
                 amount,
-            })
+            }),
+            Some(padding) => Operation::system(SystemOperation::PaddedTransfer {
+                owner: AccountOwner::CHAIN,
+                recipient: Account::chain(recipient),
+                amount,
+                padding: padding.clone(),
+            }),
         };
         if self.single_destination_per_block {
             let recipient = self.next_destination();
@@ -270,6 +307,8 @@ pub enum BenchmarkError {
     JoinError(#[from] task::JoinError),
     #[error("Chain client error: {0}")]
     ChainClient(#[from] chain_client::Error),
+    #[error("Cannot pad a transfer to exactly {0} bytes (closest: {1})")]
+    InvalidTxSize(usize, usize),
     #[error("Current histogram count is less than previous histogram count")]
     HistogramCountMismatch,
     #[error("Expected histogram value, got {0:?}")]

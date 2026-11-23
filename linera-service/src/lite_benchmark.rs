@@ -288,6 +288,12 @@ struct Args {
     /// runs from the proposal.
     #[arg(long)]
     open_loop: bool,
+
+    /// Benchmark-only: pads every transfer (as a `PaddedTransfer`, whose padding execution
+    /// ignores) so that each serialized operation is exactly this many bytes, e.g. 512 to match
+    /// the Mysticeti evaluation. Unset (the default): plain 54-byte `Transfer`s.
+    #[arg(long, env = "LINERA_BENCH_TX_SIZE")]
+    tx_size: Option<usize>,
 }
 
 fn main() -> Result<()> {
@@ -567,6 +573,10 @@ async fn run(args: Args) -> Result<()> {
             avoid_self,
             args.max_destinations_per_block,
         )
+        .and_then(|generator| match args.tx_size {
+            Some(tx_size) => generator.with_tx_size(tx_size),
+            None => Ok(generator),
+        })
         .map_err(|error| anyhow!("failed to create the operation generator: {error}"))?;
         // Either the same size for every block, or this chain's own random starting offset
         // into the shared block-size sequence, so that chains proposing at the same instant
