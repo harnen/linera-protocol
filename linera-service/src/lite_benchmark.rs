@@ -61,7 +61,6 @@ use linera_core::{
     data_types::{ChainInfoQuery, ClientOutcome},
     environment,
     node::{CrossChainMessageDelivery, NodeError, ValidatorNode, ValidatorNodeProvider as _},
-    remote_node::RemoteNode,
 };
 use linera_execution::{committee::Committee, Operation};
 use linera_rpc::{node_provider::DEFAULT_MAX_BACKOFF, Client, NodeOptions, NodeProvider};
@@ -198,7 +197,7 @@ struct Args {
     /// re-embeds the whole executed block). A validator that already voted has the value
     /// cached, so this only shrinks the third and final round trip's payload; a validator that
     /// fell behind and forgot the value transparently gets a retry with the full certificate
-    /// (see `RemoteNode::handle_optimized_confirmed_certificate`). Off by default.
+    /// (see `send_confirmed_certificate`). Off by default.
     #[arg(long)]
     light_certificates: bool,
 
@@ -1235,7 +1234,7 @@ impl LiteChainClient {
         // with the chain if the certificate is rejected everywhere.
         //
         // With --light-certificates, prefer sending each validator just the certificate's hash
-        // and signatures (no block value) via RemoteNode::handle_optimized_confirmed_certificate
+        // and signatures (no block value), see `send_confirmed_certificate`
         // -- every validator here voted on this block in the first round trip, so it already has
         // the value cached and can reconstruct the full certificate locally. A validator that
         // fell behind and forgot the value it signed gets a transparent fallback to the full
@@ -1265,23 +1264,13 @@ impl LiteChainClient {
                     let cached_certificate = cached_certificate.clone();
                     let public_key = *public_key;
                     (public_key, async move {
-                        if light_certificates {
-                            let remote_node = RemoteNode { public_key, node };
-                            remote_node
-                                .handle_optimized_confirmed_certificate(
-                                    &cached_certificate,
-                                    CrossChainMessageDelivery::NonBlocking,
-                                )
-                                .await
-                                .map(|_| ())
-                        } else {
-                            node.handle_confirmed_certificate(
-                                cached_certificate,
-                                CrossChainMessageDelivery::NonBlocking,
-                            )
-                            .await
-                            .map(|_| ())
-                        }
+                        send_confirmed_certificate(
+                            public_key,
+                            &node,
+                            cached_certificate,
+                            light_certificates,
+                        )
+                        .await
                     })
                 }),
                 &self.committee,
@@ -1295,26 +1284,13 @@ impl LiteChainClient {
                 let node = node.clone();
                 let cached_certificate = cached_certificate.clone();
                 async move {
-                    if light_certificates {
-                        let remote_node = RemoteNode {
-                            public_key: *public_key,
-                            node,
-                        };
-                        remote_node
-                            .handle_optimized_confirmed_certificate(
-                                &cached_certificate,
-                                CrossChainMessageDelivery::NonBlocking,
-                            )
-                            .await
-                            .map(|_| ())
-                    } else {
-                        node.handle_confirmed_certificate(
-                            cached_certificate,
-                            CrossChainMessageDelivery::NonBlocking,
-                        )
-                        .await
-                        .map(|_| ())
-                    }
+                    send_confirmed_certificate(
+                        *public_key,
+                        &node,
+                        cached_certificate,
+                        light_certificates,
+                    )
+                    .await
                 }
             }))
             .await;
@@ -1560,6 +1536,35 @@ fn common_prefix_bundles(per_node: Vec<Vec<IncomingBundle>>) -> Vec<IncomingBund
 /// `ValidatorUpdater::send_chain_info_for_blobs`, but looked up on the other validators since the
 /// lite client keeps no history. A certificate that itself needs blobs the validator lacks (e.g. a
 /// parent chain that the validator also missed) gets those first, up to `depth` levels.
+/// Sends a confirmed certificate to one validator: with `light`, the compact lite form (hash +
+/// signatures, no block value) if this validator signed it and so has the value cached, falling
+/// back to the full certificate if it forgot the value ([`NodeError::MissingCertificateValue`]).
+/// Same protocol as `RemoteNode::handle_optimized_confirmed_certificate`, except that the
+/// validator's signed `ChainInfoResponse` is not verified: like the vote round, this client
+/// trusts responses, so it spends no CPU on one signature check per validator per block.
+async fn send_confirmed_certificate(
+    public_key: ValidatorPublicKey,
+    node: &Client,
+    certificate: CacheArc<ConfirmedBlockCertificate>,
+    light: bool,
+) -> Result<(), NodeError> {
+    if light && certificate.is_signed_by(&public_key) {
+        match node
+            .handle_lite_certificate(
+                certificate.lite_certificate(),
+                CrossChainMessageDelivery::NonBlocking,
+            )
+            .await
+        {
+            Err(NodeError::MissingCertificateValue) => {}
+            result => return result.map(|_| ()),
+        }
+    }
+    node.handle_confirmed_certificate(certificate, CrossChainMessageDelivery::NonBlocking)
+        .await
+        .map(|_| ())
+}
+
 fn send_missing_blobs<'a>(
     node: &'a Client,
     public_key: ValidatorPublicKey,
