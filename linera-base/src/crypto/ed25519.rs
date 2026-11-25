@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     le_bytes_to_u64_array, u64_array_to_le_bytes, BcsHashable, BcsSignable, CryptoError,
-    CryptoHash, HasTypeName, Hashable,
+    CryptoHash, HasTypeName,
 };
 use crate::doc_scalar;
 
@@ -32,6 +32,61 @@ pub struct Ed25519PublicKey(pub [u8; dalek::PUBLIC_KEY_LENGTH]);
 /// An Ed25519 signature.
 #[derive(Eq, PartialEq, Copy, Clone)]
 pub struct Ed25519Signature(pub dalek::Signature);
+
+impl allocative::Allocative for Ed25519PublicKey {
+    fn visit<'a, 'b: 'a>(&self, visitor: &'a mut allocative::Visitor<'b>) {
+        visitor.visit_simple_sized::<Self>();
+    }
+}
+
+impl allocative::Allocative for Ed25519Signature {
+    fn visit<'a, 'b: 'a>(&self, visitor: &'a mut allocative::Visitor<'b>) {
+        visitor.visit_simple_sized::<Self>();
+    }
+}
+
+impl fmt::Debug for Ed25519SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted for Ed25519 secret key>")
+    }
+}
+
+impl PartialEq for Ed25519SecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bytes() == other.0.to_bytes()
+    }
+}
+
+impl Eq for Ed25519SecretKey {}
+
+/// Ed25519 public/secret key pair (used for validator keys in the `ed25519-votes` experiment).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ed25519KeyPair {
+    /// Secret key.
+    pub secret_key: Ed25519SecretKey,
+    /// Public key.
+    pub public_key: Ed25519PublicKey,
+}
+
+impl Ed25519KeyPair {
+    /// Generates a new key pair.
+    #[cfg(all(with_getrandom, with_testing))]
+    pub fn generate() -> Self {
+        let mut rng = rand::rngs::OsRng;
+        Self::generate_from(&mut rng)
+    }
+
+    /// Generates a new key pair from the given RNG. Use with care.
+    #[cfg(with_getrandom)]
+    pub fn generate_from<R: super::CryptoRng>(rng: &mut R) -> Self {
+        let secret_key = Ed25519SecretKey::generate_from(rng);
+        let public_key = secret_key.public();
+        Ed25519KeyPair {
+            secret_key,
+            public_key,
+        }
+    }
+}
 
 impl Ed25519SecretKey {
     #[cfg(all(with_getrandom, with_testing))]
@@ -75,6 +130,11 @@ impl Ed25519PublicKey {
     /// Returns bytes of the public key.
     pub fn as_bytes(&self) -> Vec<u8> {
         self.0.to_vec()
+    }
+
+    /// Same as `from_slice`; the name the validator-key code uses for `Secp256k1PublicKey`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        Self::from_slice(bytes)
     }
 
     /// Parses bytes to a public key.
@@ -338,28 +398,25 @@ impl Ed25519Signature {
     ) -> Result<(), dalek::SignatureError>
     where
         T: BcsSignable<'de>,
-        I: IntoIterator<Item = (&'a Ed25519PublicKey, &'a Ed25519Signature)>,
+        I: IntoIterator<Item = &'a (Ed25519PublicKey, Ed25519Signature)>,
     {
-        let mut msg = Vec::new();
-        value.write(&mut msg);
-        let mut messages = Vec::new();
+        // Signatures are made over the value's `CryptoHash` (see `sign_prehash`), so verify over it too.
+        let prehash = CryptoHash::new(value).as_bytes().0;
         let mut signatures = Vec::new();
         let mut public_keys = Vec::new();
         for (addr, sig) in votes {
-            messages.push(msg.as_slice());
             signatures.push(sig.0);
             public_keys.push(dalek::VerifyingKey::from_bytes(&addr.0)?);
         }
+        let messages = vec![&prehash[..]; signatures.len()];
         dalek::verify_batch(&messages[..], &signatures[..], &public_keys[..])
     }
 
-    /// Verifies a batch of signatures.
-    // NOTE: This is unused now since we don't use ed25519 in consensus layer.
-    #[allow(unused)]
+    /// Verifies a batch of signatures over the same value (one batched Ed25519 check).
     pub fn verify_batch<'a, 'de, T, I>(value: &'a T, votes: I) -> Result<(), CryptoError>
     where
         T: BcsSignable<'de>,
-        I: IntoIterator<Item = (&'a Ed25519PublicKey, &'a Ed25519Signature)>,
+        I: IntoIterator<Item = &'a (Ed25519PublicKey, Ed25519Signature)>,
     {
         Ed25519Signature::verify_batch_internal(value, votes).map_err(|error| {
             CryptoError::InvalidSignature {
@@ -454,6 +511,31 @@ mod tests {
         assert!(s.check(&ts, addr2).is_err());
         assert!(s.check(&tsx, addr1).is_err());
         assert!(s.check(&foo, addr1).is_err());
+    }
+
+    #[test]
+    fn test_verify_batch() {
+        use crate::crypto::{
+            ed25519::{Ed25519KeyPair, Ed25519Signature},
+            TestString,
+        };
+
+        let ts = TestString("hello".into());
+        let tsx = TestString("hellox".into());
+        let keys: Vec<_> = (0..3).map(|_| Ed25519KeyPair::generate()).collect();
+        let mut votes: Vec<_> = keys
+            .iter()
+            .map(|k| (k.public_key, Ed25519Signature::new(&ts, &k.secret_key)))
+            .collect();
+        // Signatures are over the value's hash, as everywhere else; the batch must accept them.
+        assert!(Ed25519Signature::verify_batch(&ts, votes.iter()).is_ok());
+        assert!(Ed25519Signature::verify_batch(&tsx, votes.iter()).is_err());
+        // One vote for another value makes the whole batch fail.
+        votes[1].1 = Ed25519Signature::new(&tsx, &keys[1].secret_key);
+        assert!(Ed25519Signature::verify_batch(&ts, votes.iter()).is_err());
+        // A vote attributed to the wrong validator too.
+        votes[1] = (keys[2].public_key, Ed25519Signature::new(&ts, &keys[1].secret_key));
+        assert!(Ed25519Signature::verify_batch(&ts, votes.iter()).is_err());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::{fmt::Display, io, num::ParseIntError, str::FromStr};
 use allocative::Allocative;
 use alloy_primitives::FixedBytes;
 use custom_debug_derive::Debug;
-pub use ed25519::{Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature};
+pub use ed25519::{Ed25519KeyPair, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature};
 pub use hash::*;
 use linera_witty::{WitLoad, WitStore, WitType};
 pub use secp256k1::{
@@ -27,14 +27,16 @@ use thiserror::Error;
 
 use crate::{hex_debug, identifiers::AccountOwner, visit_allocative_simple};
 
+// Experiment (branch ed25519-votes): validators sign votes with Ed25519 instead of secp256k1 ECDSA, so
+// that certificates can be checked with one batched Ed25519 verification.
 /// The public key of a validator.
-pub type ValidatorPublicKey = secp256k1::Secp256k1PublicKey;
+pub type ValidatorPublicKey = ed25519::Ed25519PublicKey;
 /// The private key of a validator.
-pub type ValidatorSecretKey = secp256k1::Secp256k1SecretKey;
+pub type ValidatorSecretKey = ed25519::Ed25519SecretKey;
 /// The signature of a validator.
-pub type ValidatorSignature = secp256k1::Secp256k1Signature;
+pub type ValidatorSignature = ed25519::Ed25519Signature;
 /// The key pair of a validator.
-pub type ValidatorKeypair = secp256k1::Secp256k1KeyPair;
+pub type ValidatorKeypair = ed25519::Ed25519KeyPair;
 
 /// The public key of a chain owner.
 /// The corresponding private key is allowed to propose blocks
