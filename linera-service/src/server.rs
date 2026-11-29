@@ -585,6 +585,14 @@ enum ServerCommand {
         #[arg(long, default_value_t = 8)]
         max_migrations_per_round: usize,
 
+        /// Maximum number of elastic workers drained per round. Every worker
+        /// idle for `scale_down_rounds` typically becomes eligible together
+        /// (e.g. after offered load drops sharply); without this cap they'd
+        /// all drain -- and migrate all their resident chains back -- in a
+        /// single round, which can be a large, concentrated migration burst.
+        #[arg(long, default_value_t = 8)]
+        max_drains_per_round: usize,
+
         /// Number of consecutive idle rounds before an elastic worker is
         /// drained and stopped.
         #[arg(long, default_value_t = 5)]
@@ -842,6 +850,7 @@ async fn run(options: ServerOptions) {
             high_watermark,
             low_watermark,
             max_migrations_per_round,
+            max_drains_per_round,
             scale_down_rounds,
             cooldown_rounds,
             spawn_command,
@@ -853,6 +862,7 @@ async fn run(options: ServerOptions) {
                 high_watermark,
                 low_watermark: low_watermark.unwrap_or(high_watermark / 4.0),
                 max_migrations_per_round,
+                max_drains_per_round,
                 scale_down_rounds,
                 cooldown_rounds,
                 spawn_command: spawn_command

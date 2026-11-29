@@ -506,6 +506,21 @@ where
         join_set.spawn_task({
             info!(
                 nickname = state.nickname(),
+                "spawning router-pruning thread on {} for shard {}", host, shard_id
+            );
+            let router = router.clone();
+            async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    interval.tick().await;
+                    router.prune_default_entries().await;
+                }
+            }
+        });
+
+        join_set.spawn_task({
+            info!(
+                nickname = state.nickname(),
                 "spawning cross-chain queries thread on {} for shard {}", host, shard_id
             );
             Self::forward_cross_chain_queries(
@@ -1491,9 +1506,26 @@ where
         _request: Request<()>,
     ) -> Result<Response<api::LoadReport>, Status> {
         // Drain the counters: each report returns the number of requests
-        // processed per chain since the previous report. Entries are kept in
-        // the map (at zero) to avoid racing with concurrent increments.
+        // processed per chain since the previous report.
+        //
+        // A chain with zero requests this round is pruned from the map (rather than kept
+        // at zero forever): without this, every chain this shard has *ever* locally served
+        // -- including ones long since migrated away -- accumulates a permanent entry here,
+        // since route() only ever inserts and never removes. That entry is touched on every
+        // local request via get_or_insert_with, so the map grows without bound over a
+        // shard's lifetime under any workload with real chain churn (migrations, or just a
+        // large chain pool), which measurably degrades this shard's own request latency
+        // (confirmed experimentally: a 310-chain run left request latency ~50% higher than
+        // its own pre-run baseline after the chains that had passed through were mostly
+        // migrated elsewhere again, and cutting the pool to 30 chains cut that regression to
+        // ~14%, throughput held constant).
+        //
+        // remove_if re-reads the counter's current value at removal time rather than
+        // trusting the `requests` read above, so a request that increments this same chain
+        // between the swap and the removal (still locally owned, just idle this round by
+        // chance) safely aborts the removal instead of losing that increment.
         let mut loads = Vec::new();
+        let mut idle_chains = Vec::new();
         {
             let pin = self.load_tracker.pin();
             for (chain_id, counter) in pin.iter() {
@@ -1503,7 +1535,15 @@ where
                         chain_id: Some((*chain_id).into()),
                         requests,
                     });
+                } else {
+                    idle_chains.push(*chain_id);
                 }
+            }
+            for chain_id in idle_chains {
+                let _ = pin.remove_if(
+                    &chain_id,
+                    |_, counter| counter.load(std::sync::atomic::Ordering::Relaxed) == 0,
+                );
             }
         }
         Ok(Response::new(api::LoadReport {

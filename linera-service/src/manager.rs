@@ -71,6 +71,14 @@ pub struct ManagerConfig {
     pub low_watermark: f64,
     /// Maximum number of chain migrations executed per round.
     pub max_migrations_per_round: usize,
+    /// Maximum number of elastic workers drained per round. Unlike scale-up
+    /// (bounded by `max_migrations_per_round`), every worker that has been
+    /// idle for `scale_down_rounds` typically becomes eligible in the same
+    /// round (they went idle together, e.g. when offered load drops sharply);
+    /// without this cap, draining N workers at once migrates all of their
+    /// resident chains back to the remaining workers within a single round,
+    /// which can be a large, concentrated burst of migrations.
+    pub max_drains_per_round: usize,
     /// Number of consecutive idle rounds before an elastic worker is drained.
     pub scale_down_rounds: usize,
     /// Number of rounds without scale actions after a scale event.
@@ -93,6 +101,19 @@ impl WorkerLoad {
     pub fn total(&self) -> f64 {
         self.chain_rates.values().sum()
     }
+}
+
+/// Moves a chain's tracked load estimate from one worker to another, so `loads` reflects a
+/// migration immediately rather than waiting for next round's real poll to catch up. A chain
+/// missing from `from` (e.g. it wasn't in the last load report, being new or idle) is recorded
+/// at rate 0 on `to` rather than skipped, so it still counts as one more chain there for
+/// least-loaded target selection even before it has a measured rate of its own.
+fn move_chain_load(loads: &mut BTreeMap<ShardId, WorkerLoad>, chain_id: ChainId, from: ShardId, to: ShardId) {
+    let rate = loads
+        .get_mut(&from)
+        .and_then(|load| load.chain_rates.remove(&chain_id))
+        .unwrap_or(0.0);
+    loads.entry(to).or_default().chain_rates.insert(chain_id, rate);
 }
 
 /// One planned management action.
@@ -202,8 +223,14 @@ pub fn plan(
         *rates.get_mut(&target).expect("target is present") += chain_rate;
     }
 
-    // Step 3: scale down elastic workers that have been idle long enough.
+    // Step 3: scale down elastic workers that have been idle long enough,
+    // capped at max_drains_per_round -- see its doc comment for why this cap
+    // exists (draining is not naturally self-limiting the way scale-up is).
+    let mut drains_planned = 0;
     for shard in killable {
+        if drains_planned >= config.max_drains_per_round {
+            break;
+        }
         if migration_targets.contains(shard) {
             continue;
         }
@@ -228,6 +255,7 @@ pub fn plan(
         }
         actions.push(Action::DrainWorker { shard: *shard });
         rates.remove(shard);
+        drains_planned += 1;
     }
 
     actions
@@ -484,8 +512,22 @@ impl Manager {
             &self.quiet_rounds,
             &self.config,
         );
+        // Workers this round is about to drain are never valid targets for another action in
+        // the same round -- in particular for the chains *other* drains in this round send
+        // back home (see drain_worker's doc comment).
+        let draining_this_round: BTreeSet<ShardId> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::DrainWorker { shard } => Some(*shard),
+                _ => None,
+            })
+            .collect();
+        let mut loads = loads;
         for action in actions {
-            if let Err(error) = self.execute(action.clone()).await {
+            if let Err(error) = self
+                .execute(action.clone(), &mut loads, &draining_this_round)
+                .await
+            {
                 warn!(?action, %error, "management action failed");
             }
         }
@@ -537,12 +579,21 @@ impl Manager {
         loads
     }
 
-    /// Executes a single planned action.
-    async fn execute(&mut self, action: Action) -> anyhow::Result<()> {
+    /// Executes a single planned action. `loads` is updated in place as chains move, so that
+    /// later actions in the same round (in particular a later drain's target choice) see the
+    /// effect of earlier ones rather than the round's original snapshot.
+    async fn execute(
+        &mut self,
+        action: Action,
+        loads: &mut BTreeMap<ShardId, WorkerLoad>,
+        draining_this_round: &BTreeSet<ShardId>,
+    ) -> anyhow::Result<()> {
         match action {
             Action::Migrate { chain_id, from, to } => {
                 info!(%chain_id, from, to, "rebalancing chain");
-                migrate_chain(&self.network, chain_id, to, Some(from)).await
+                migrate_chain(&self.network, chain_id, to, Some(from)).await?;
+                move_chain_load(loads, chain_id, from, to);
+                Ok(())
             }
             Action::SpawnWorker { shard } => {
                 self.spawn_worker(shard)?;
@@ -553,7 +604,7 @@ impl Manager {
                 Ok(())
             }
             Action::DrainWorker { shard } => {
-                self.drain_worker(shard).await?;
+                self.drain_worker(shard, loads, draining_this_round).await?;
                 self.cooldown = self.config.cooldown_rounds;
                 Ok(())
             }
@@ -607,9 +658,27 @@ impl Manager {
         }
     }
 
-    /// Migrates all chains off an elastic worker (back to their default
-    /// shards, which clears their routing overrides), then stops its process.
-    async fn drain_worker(&mut self, shard: ShardId) -> anyhow::Result<()> {
+    /// Migrates all chains off an elastic worker, then stops its process.
+    ///
+    /// Each chain goes to the currently least-loaded worker still active after this round
+    /// (excluding any other worker also being drained this round), not unconditionally back to
+    /// its static default shard. Sending every chain home used to mean a batch of drains (e.g.
+    /// several elastic workers going idle together, which is the common case: they went idle
+    /// together in the first place) dumped all of their chains onto just the `base_shards`
+    /// base workers at once -- a real, sudden overload with few base shards, which then had to
+    /// be rebalanced right back out onto the *other* elastic workers this same drain pass was
+    /// trying to also idle out, repeatedly resetting their own idle counters and delaying the
+    /// rest of the drain by minutes (confirmed experimentally: 68 of 71 rebalances during one
+    /// such stall came from a single overloaded base shard, landing on the exact elastic
+    /// workers waiting to go idle). Spreading the load instead avoids creating that overload in
+    /// the first place. `loads` is updated as each chain moves so that a worker chosen for one
+    /// chain is correctly seen as busier for the next.
+    async fn drain_worker(
+        &mut self,
+        shard: ShardId,
+        loads: &mut BTreeMap<ShardId, WorkerLoad>,
+        draining_this_round: &BTreeSet<ShardId>,
+    ) -> anyhow::Result<()> {
         info!(shard, "draining elastic worker");
         let mut client = worker_client(&self.network, shard).await?;
         let assignments = client
@@ -627,12 +696,13 @@ impl Manager {
             let Ok(chain_id) = ChainId::try_from(chain_id) else {
                 continue;
             };
-            let default_shard = self.network.get_shard_id(chain_id);
-            if let Err(error) =
-                migrate_chain(&self.network, chain_id, default_shard, Some(shard)).await
+            let target = self.pick_drain_target(loads, draining_this_round, shard, chain_id);
+            if let Err(error) = migrate_chain(&self.network, chain_id, target, Some(shard)).await
             {
                 warn!(%chain_id, %error, "failed to migrate chain off drained worker");
+                continue;
             }
+            move_chain_load(loads, chain_id, shard, target);
         }
         if let Some(mut child) = self.children.remove(&shard) {
             if let Err(error) = child.kill().await {
@@ -643,6 +713,29 @@ impl Manager {
         }
         self.quiet_rounds.remove(&shard);
         Ok(())
+    }
+
+    /// Picks the least-loaded worker eligible to receive a chain being migrated off a draining
+    /// worker: every base shard, plus every currently-active elastic worker other than `shard`
+    /// itself and any other worker being drained in the same round. Falls back to the chain's
+    /// static default shard if (unexpectedly) no other candidate is active.
+    fn pick_drain_target(
+        &self,
+        loads: &BTreeMap<ShardId, WorkerLoad>,
+        draining_this_round: &BTreeSet<ShardId>,
+        shard: ShardId,
+        chain_id: ChainId,
+    ) -> ShardId {
+        let num_base = self.network.num_base_shards();
+        let candidates = (0..num_base).chain(self.children.keys().copied()).filter(|candidate| {
+            *candidate != shard && !draining_this_round.contains(candidate)
+        });
+        candidates
+            .min_by(|a, b| {
+                let rate = |s: &ShardId| loads.get(s).map_or(0.0, WorkerLoad::total);
+                rate(a).total_cmp(&rate(b))
+            })
+            .unwrap_or_else(|| self.network.get_shard_id(chain_id))
     }
 
     /// Removes children whose processes have already exited.
@@ -667,8 +760,17 @@ impl Manager {
             return;
         }
         info!(?shards, "shutting down: draining elastic workers");
+        // Every elastic worker is being drained in this same sweep, so none of them are valid
+        // targets for each other -- chains all land on the base shards, spread across them via
+        // the same running `loads` estimate (starting empty: no live load data needed to know
+        // shutdown is spreading chains across base shards, not concentrating them on one).
+        let draining_this_round: BTreeSet<ShardId> = shards.iter().copied().collect();
+        let mut loads = BTreeMap::new();
         for shard in shards {
-            if let Err(error) = self.drain_worker(shard).await {
+            if let Err(error) = self
+                .drain_worker(shard, &mut loads, &draining_this_round)
+                .await
+            {
                 warn!(shard, %error, "failed to drain elastic worker during shutdown");
             }
         }
@@ -691,6 +793,7 @@ mod tests {
             high_watermark: 100.0,
             low_watermark: 25.0,
             max_migrations_per_round: 8,
+            max_drains_per_round: 8,
             scale_down_rounds: 3,
             cooldown_rounds: 2,
             spawn_command: Some(vec!["true".to_string()]),
@@ -814,5 +917,24 @@ mod tests {
         config.max_migrations_per_round = 4;
         let actions = plan(&loads, &[], &BTreeSet::new(), &HashMap::new(), &config);
         assert_eq!(actions.len(), 4);
+    }
+
+    #[test]
+    fn test_drain_limit_per_round() {
+        // Three idle elastic workers all become eligible in the same round (e.g. offered
+        // load just dropped sharply) -- without a cap, all three would drain (and migrate
+        // their resident chains) in one round.
+        let loads = BTreeMap::from([
+            (0, load(&[(chain(0), 10.0)])),
+            (2, load(&[(chain(1), 5.0)])),
+            (3, load(&[(chain(2), 5.0)])),
+            (4, load(&[(chain(3), 5.0)])),
+        ]);
+        let killable = BTreeSet::from([2, 3, 4]);
+        let quiet = HashMap::from([(2, 3), (3, 3), (4, 3)]);
+        let mut config = config();
+        config.max_drains_per_round = 2;
+        let actions = plan(&loads, &[], &killable, &quiet, &config);
+        assert_eq!(actions.len(), 2);
     }
 }

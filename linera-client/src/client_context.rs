@@ -1153,7 +1153,22 @@ impl<Env: Environment> ClientContext<Env> {
     ) -> Result<Vec<ConfirmedBlockCertificate>, Error> {
         // Try processing the inbox optimistically without waiting for validator notifications.
         chain_client.synchronize_from_validators().await?;
-        let (certificates, maybe_timeout) = chain_client.process_inbox_without_prepare().await?;
+        let (certificates, maybe_timeout) = match chain_client.process_inbox_without_prepare().await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // The optimistic fast path can race a freshly-opened chain's own
+                // ChainDescription blob landing in local storage: with a single validator
+                // that write resolves essentially synchronously, but with a real multi-
+                // validator quorum it requires genuine network round trips, which widens the
+                // window enough to actually lose the race (observed reliably against both a
+                // real multi-host committee and a co-located one with several chains opened
+                // concurrently). prepare_chain() does a full sync, including backfilling any
+                // missing blobs from the validators, so retry once through it before giving up.
+                chain_client.prepare_chain().await?;
+                chain_client.process_inbox_without_prepare().await?
+            }
+        };
         assert!(
             maybe_timeout.is_none(),
             "Should not timeout within benchmark!"
